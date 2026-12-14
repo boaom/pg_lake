@@ -1,0 +1,6 @@
+*.o
+*.so
+*.bc
+.deps/
+*.log
+results/
