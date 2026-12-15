@@ -98,6 +98,136 @@ queue_pending_create(Oid heap)
 	SetUserIdAndSecContext(saveUser, saveSec);
 }
 
+/* ---- ALTER TABLE on a synced heap: mirror the column change ------------ */
+
+/* mirror oid of a synced heap table, or InvalidOid */
+static Oid
+sync_mirror_of(Oid heap)
+{
+	Oid			types[1] = {OIDOID};
+	Datum		values[1];
+	Oid			mirror = InvalidOid;
+
+	if (!OidIsValid(heap) || RecoveryInProgress() ||
+		!OidIsValid(get_extension_oid("pg_lake_sync", true)))
+		return InvalidOid;
+	values[0] = ObjectIdGetDatum(heap);
+	if (SPI_connect() != SPI_OK_CONNECT)
+		elog(ERROR, "lake_sync: SPI_connect failed");
+	if (SPI_execute_with_args("SELECT mirror_table_oid::int8 FROM lake_sync.sync_tables "
+							  "WHERE heap_table_oid = $1",
+							  1, types, values, NULL, true, 1) == SPI_OK_SELECT &&
+		SPI_processed == 1)
+	{
+		bool		isnull;
+		Datum		d = SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull);
+
+		if (!isnull)
+			mirror = (Oid) DatumGetInt64(d);
+	}
+	SPI_finish();
+	return mirror;
+}
+
+static char *
+mirror_qual_name(Oid mirror)
+{
+	char	   *rel = get_rel_name(mirror);
+
+	if (rel == NULL)
+		ereport(ERROR, (errmsg("lake_sync: mirror table %u does not exist", mirror)));
+	return psprintf("%s.%s",
+					quote_identifier(get_namespace_name(get_rel_namespace(mirror))),
+					quote_identifier(rel));
+}
+
+/* run DDL on the mirror as superuser, in the caller's transaction */
+static void
+run_mirror_ddl(List *stmts)
+{
+	Oid			saveUser;
+	int			saveSec;
+	ListCell   *lc;
+
+	if (stmts == NIL)
+		return;
+	GetUserIdAndSecContext(&saveUser, &saveSec);
+	SetUserIdAndSecContext(BOOTSTRAP_SUPERUSERID, saveSec | SECURITY_LOCAL_USERID_CHANGE);
+	if (SPI_connect() != SPI_OK_CONNECT)
+		elog(ERROR, "lake_sync: SPI_connect failed");
+	foreach(lc, stmts)
+	{
+		const char *sql = (const char *) lfirst(lc);
+
+		if (SPI_execute(sql, false, 0) < 0)
+			elog(ERROR, "lake_sync: cannot apply to mirror: %s", sql);
+	}
+	SPI_finish();
+	SetUserIdAndSecContext(saveUser, saveSec);
+}
+
+/*
+ * Before the ALTER runs: reject what the mirror cannot follow, remember the
+ * column changes. *addCols gets names of added columns (their final type is
+ * read from the catalog afterwards); *stmts gets ready DDL for drops.
+ */
+static void
+plan_alter_table(AlterTableStmt *ats, Oid mirror, List **addCols, List **stmts)
+{
+	ListCell   *lc;
+	char	   *mq = mirror_qual_name(mirror);
+
+	foreach(lc, ats->cmds)
+	{
+		AlterTableCmd *cmd = (AlterTableCmd *) lfirst(lc);
+
+		switch (cmd->subtype)
+		{
+			case AT_AddColumn:
+				*addCols = lappend(*addCols, pstrdup(((ColumnDef *) cmd->def)->colname));
+				break;
+			case AT_DropColumn:
+				*stmts = lappend(*stmts, psprintf("ALTER FOREIGN TABLE %s DROP COLUMN IF EXISTS %s",
+												  mq, quote_identifier(cmd->name)));
+				break;
+			case AT_AlterColumnType:
+				ereport(ERROR,
+						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						 errmsg("lake_sync: cannot change the type of column \"%s\" of a synced table",
+								cmd->name),
+						 errhint("Run lake_sync.drop_sync first, then create the sync again.")));
+				break;
+			default:
+				break;
+		}
+	}
+}
+
+static List *
+add_column_stmts(Oid heap, Oid mirror, List *addCols)
+{
+	List	   *stmts = NIL;
+	ListCell   *lc;
+	char	   *mq = mirror_qual_name(mirror);
+
+	foreach(lc, addCols)
+	{
+		const char *col = (const char *) lfirst(lc);
+		AttrNumber	att = get_attnum(heap, col);
+		Oid			typ;
+		int32		typmod;
+		Oid			coll;
+
+		if (att == InvalidAttrNumber)
+			continue;			/* ADD COLUMN IF NOT EXISTS that did nothing */
+		get_atttypetypmodcoll(heap, att, &typ, &typmod, &coll);
+		stmts = lappend(stmts, psprintf("ALTER FOREIGN TABLE %s ADD COLUMN IF NOT EXISTS %s %s",
+										mq, quote_identifier(col),
+										format_type_with_typemod(typ, typmod)));
+	}
+	return stmts;
+}
+
 static void
 lake_sync_process_utility(PlannedStmt *pstmt, const char *queryString,
 						  bool readOnlyTree, ProcessUtilityContext context,
@@ -106,6 +236,36 @@ lake_sync_process_utility(PlannedStmt *pstmt, const char *queryString,
 {
 	Node	   *parsetree = pstmt->utilityStmt;
 	RangeVar   *syncRel = NULL;
+	Oid			alterHeap = InvalidOid;
+	Oid			alterMirror = InvalidOid;
+	List	   *addCols = NIL;
+	List	   *mirrorStmts = NIL;
+
+	if (IsA(parsetree, AlterTableStmt) &&
+		((AlterTableStmt *) parsetree)->objtype == OBJECT_TABLE)
+	{
+		AlterTableStmt *ats = (AlterTableStmt *) parsetree;
+
+		alterHeap = RangeVarGetRelid(ats->relation, NoLock, true);
+		alterMirror = sync_mirror_of(alterHeap);
+		if (OidIsValid(alterMirror))
+			plan_alter_table(ats, alterMirror, &addCols, &mirrorStmts);
+	}
+	else if (IsA(parsetree, RenameStmt) &&
+			 ((RenameStmt *) parsetree)->renameType == OBJECT_COLUMN &&
+			 ((RenameStmt *) parsetree)->relationType == OBJECT_TABLE)
+	{
+		RenameStmt *rs = (RenameStmt *) parsetree;
+
+		alterHeap = RangeVarGetRelid(rs->relation, NoLock, true);
+		alterMirror = sync_mirror_of(alterHeap);
+		if (OidIsValid(alterMirror))
+			mirrorStmts = lappend(mirrorStmts,
+								  psprintf("ALTER FOREIGN TABLE %s RENAME COLUMN %s TO %s",
+										   mirror_qual_name(alterMirror),
+										   quote_identifier(rs->subname),
+										   quote_identifier(rs->newname)));
+	}
 
 	if (IsA(parsetree, CreateStmt))
 	{
@@ -144,6 +304,13 @@ lake_sync_process_utility(PlannedStmt *pstmt, const char *queryString,
 
 	if (syncRel != NULL)
 		queue_pending_create(RangeVarGetRelid(syncRel, NoLock, false));
+
+	if (OidIsValid(alterMirror))
+	{
+		CommandCounterIncrement();	/* see the new heap columns */
+		run_mirror_ddl(list_concat(mirrorStmts,
+								   add_column_stmts(alterHeap, alterMirror, addCols)));
+	}
 }
 
 /* ---- sync worker: run the queued creates ------------------------------- */

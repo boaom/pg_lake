@@ -23,6 +23,9 @@
 #include "executor/spi.h"
 #include "lib/stringinfo.h"
 #include "utils/builtins.h"
+#include "utils/array.h"
+#include "utils/hsearch.h"
+#include "common/hashfn.h"
 #include "utils/lsyscache.h"
 #include "utils/guc.h"
 #include "utils/snapmgr.h"
@@ -104,19 +107,6 @@ get_u32(Cursor *c)
 	return pg_ntoh32(v);
 }
 
-static const char *
-get_cstr(Cursor *c)
-{
-	const char *s = c->p;
-
-	while (c->p < c->end && *c->p)
-		c->p++;
-	if (c->p >= c->end)
-		elog(ERROR, "lake_sync: unterminated string in pgoutput message");
-	c->p++;
-	return s;
-}
-
 /*
  * One decoded tuple: per column kind 'n' (null), 'u' (unchanged toast),
  * 't' (text value).
@@ -165,6 +155,7 @@ typedef struct RelInfo
 	char	  **attNames;		/* heap column names, in attnum order */
 	Oid		   *attTypes;
 	bool	   *isKey;
+	bool	   *onMirror;		/* same-named column exists on the mirror */
 	int			nkeys;
 } RelInfo;
 
@@ -192,11 +183,14 @@ load_relinfo(Oid heapOid, Oid mirrorOid)
 	initStringInfo(&q);
 	appendStringInfo(&q,
 					 "SELECT a.attname::text, a.atttypid::int4, "
-					 "       COALESCE(a.attnum = ANY (i.indkey::int2[]), false) "
+					 "       COALESCE(a.attnum = ANY (i.indkey::int2[]), false), "
+					 "       EXISTS (SELECT 1 FROM pg_attribute m WHERE m.attrelid = %u "
+					 "               AND m.attname = a.attname AND m.attnum > 0 "
+					 "               AND NOT m.attisdropped) "
 					 "FROM pg_attribute a "
 					 "LEFT JOIN pg_index i ON i.indrelid = a.attrelid AND i.indisprimary "
 					 "WHERE a.attrelid = %u AND a.attnum > 0 AND NOT a.attisdropped "
-					 "ORDER BY a.attnum", heapOid);
+					 "ORDER BY a.attnum", mirrorOid, heapOid);
 	rc = SPI_execute(q.data, true, 0);
 	if (rc != SPI_OK_SELECT)
 		elog(ERROR, "lake_sync: cannot read attributes of %u", heapOid);
@@ -205,6 +199,7 @@ load_relinfo(Oid heapOid, Oid mirrorOid)
 	ri->attNames = MemoryContextAlloc(CurrentMemoryContext, sizeof(char *) * ri->natts);
 	ri->attTypes = palloc(sizeof(Oid) * ri->natts);
 	ri->isKey = palloc(sizeof(bool) * ri->natts);
+	ri->onMirror = palloc(sizeof(bool) * ri->natts);
 	for (int i = 0; i < ri->natts; i++)
 	{
 		bool		isnull;
@@ -214,105 +209,240 @@ load_relinfo(Oid heapOid, Oid mirrorOid)
 		ri->attNames[i] = pstrdup(SPI_getvalue(tup, td, 1));
 		ri->attTypes[i] = (Oid) DatumGetInt32(SPI_getbinval(tup, td, 2, &isnull));
 		ri->isKey[i] = DatumGetBool(SPI_getbinval(tup, td, 3, &isnull));
+		ri->onMirror[i] = DatumGetBool(SPI_getbinval(tup, td, 4, &isnull));
+		if (ri->isKey[i] && !ri->onMirror[i])
+			ereport(ERROR,
+					(errmsg("lake_sync: key column %s is missing on mirror %s",
+							ri->attNames[i], ri->mirrorQualName)));
 		if (ri->isKey[i])
 			ri->nkeys++;
 	}
 	return ri;
 }
 
-/* ---- applying one tuple ------------------------------------------------ */
+/* ---- batching changes per primary key ---------------------------------- */
+
+/*
+ * Changes of one batch are merged by primary key (last change wins) and then
+ * written to the mirror with one DELETE and one INSERT. Every Iceberg write
+ * creates data / delete files, so per-row SQL is far too slow.
+ */
+typedef struct PendingEntry
+{
+	char	   *key;			/* hash key, must be first */
+	DecodedTuple *tup;			/* new row, or old key tuple when del */
+	bool		del;
+} PendingEntry;
+
+static uint32
+pending_hash(const void *key, Size keysize)
+{
+	const char *s = *(char *const *) key;
+
+	return hash_bytes((const unsigned char *) s, (int) strlen(s));
+}
+
+static int
+pending_match(const void *a, const void *b, Size keysize)
+{
+	return strcmp(*(char *const *) a, *(char *const *) b);
+}
+
+static HTAB *
+pending_create(void)
+{
+	HASHCTL		ctl;
+
+	memset(&ctl, 0, sizeof(ctl));
+	ctl.keysize = sizeof(char *);
+	ctl.entrysize = sizeof(PendingEntry);
+	ctl.hash = pending_hash;
+	ctl.match = pending_match;
+	ctl.hcxt = CurrentMemoryContext;
+	return hash_create("lake_sync pending changes", 1024, &ctl,
+					   HASH_ELEM | HASH_FUNCTION | HASH_COMPARE | HASH_CONTEXT);
+}
+
+/* length-prefixed key values, so ('a|b','c') and ('a','b|c') differ */
+static char *
+make_key(RelInfo *ri, DecodedTuple *t)
+{
+	StringInfoData s;
+
+	initStringInfo(&s);
+	for (int i = 0; i < ri->natts; i++)
+	{
+		if (!ri->isKey[i])
+			continue;
+		if (i >= t->natts || t->kind[i] != 't')
+			elog(ERROR, "lake_sync: key column %s missing in change", ri->attNames[i]);
+		appendStringInfo(&s, "%zu:%s|", strlen(t->val[i]), t->val[i]);
+	}
+	return s.data;
+}
 
 static void
-exec_with_text_params(const char *sql, int nargs, Oid *argtypes, char **vals)
+pending_set(HTAB *pending, RelInfo *ri, DecodedTuple *t, bool isDelete)
 {
-	Datum	   *values = palloc(sizeof(Datum) * Max(nargs, 1));
-	char	   *nulls = palloc(Max(nargs, 1));
+	char	   *key;
+	bool		found;
+	PendingEntry *e;
+
+	if (ri->nkeys == 0)
+		ereport(ERROR, (errmsg("lake_sync: heap table has no primary key")));
+	if (!isDelete)
+		for (int i = 0; i < ri->natts && i < t->natts; i++)
+			if (t->kind[i] == 'u')
+				ereport(ERROR,
+						(errmsg("lake_sync: unchanged TOAST value for column %s",
+								ri->attNames[i]),
+						 errhint("ALTER TABLE ... REPLICA IDENTITY FULL on the heap table.")));
+	key = make_key(ri, t);
+	e = hash_search(pending, &key, HASH_ENTER, &found);
+	e->tup = t;
+	e->del = isDelete;
+}
+
+static Datum
+text_array(char **vals, bool *nulls, int n)
+{
+	Datum	   *d = palloc(sizeof(Datum) * n);
+	int			dims[1];
+	int			lbs[1];
+
+	dims[0] = n;
+	lbs[0] = 1;
+	for (int j = 0; j < n; j++)
+		d[j] = nulls[j] ? (Datum) 0 : CStringGetTextDatum(vals[j]);
+	return PointerGetDatum(construct_md_array(d, nulls, 1, dims, lbs,
+											  TEXTOID, -1, false, TYPALIGN_INT));
+}
+
+/* SELECT u.c1::t1, ... FROM unnest($1, ...) AS u(c1, ...) */
+static void
+append_unnest_select(StringInfo sql, RelInfo *ri, bool keysOnly)
+{
+	int			n = 0;
+
+	appendStringInfoString(sql, "SELECT ");
+	for (int i = 0; i < ri->natts; i++)
+	{
+		if (keysOnly ? !ri->isKey[i] : !ri->onMirror[i])
+			continue;
+		appendStringInfo(sql, "%su.c%d::%s", n ? ", " : "", n + 1,
+						 format_type_be(ri->attTypes[i]));
+		n++;
+	}
+	appendStringInfoString(sql, " FROM unnest(");
+	for (int j = 0; j < n; j++)
+		appendStringInfo(sql, "%s$%d", j ? ", " : "", j + 1);
+	appendStringInfoString(sql, ") AS u(");
+	for (int j = 0; j < n; j++)
+		appendStringInfo(sql, "%sc%d", j ? ", " : "", j + 1);
+	appendStringInfoChar(sql, ')');
+}
+
+static void
+run_array_sql(const char *sql, int nargs, Datum *args)
+{
+	Oid		   *types = palloc(sizeof(Oid) * nargs);
 	int			rc;
 
-	for (int i = 0; i < nargs; i++)
-	{
-		if (vals[i] == NULL)
-		{
-			values[i] = (Datum) 0;
-			nulls[i] = 'n';
-		}
-		else
-		{
-			Oid			infunc;
-			Oid			ioparam;
-
-			getTypeInputInfo(argtypes[i], &infunc, &ioparam);
-			values[i] = OidInputFunctionCall(infunc, vals[i], ioparam, -1);
-			nulls[i] = ' ';
-		}
-	}
-	rc = SPI_execute_with_args(sql, nargs, argtypes, values, nulls, false, 0);
+	for (int j = 0; j < nargs; j++)
+		types[j] = TEXTARRAYOID;
+	rc = SPI_execute_with_args(sql, nargs, types, args, NULL, false, 0);
 	if (rc < 0)
 		elog(ERROR, "lake_sync: SPI error %d running: %s", rc, sql);
 }
 
-/* DELETE FROM mirror WHERE key1 = $1 AND key2 = $2 ... */
+/* write all pending changes: one DELETE for every touched key, one INSERT */
 static void
-apply_delete(RelInfo *ri, DecodedTuple *keyTuple)
+flush_pending(HTAB *pending, RelInfo *ri)
 {
+	long		n = hash_get_num_entries(pending);
+	PendingEntry **ents;
+	HASH_SEQ_STATUS st;
+	PendingEntry *e;
+	int			nput = 0;
+	int			k = 0;
+	int			ncols = 0;
+	char	  **vals;
+	bool	   *nulls;
+	Datum	   *args;
 	StringInfoData sql;
-	Oid		   *types = palloc(sizeof(Oid) * ri->nkeys);
-	char	  **vals = palloc(sizeof(char *) * ri->nkeys);
-	int			n = 0;
 
+	if (n == 0)
+		return;
+	ents = palloc(sizeof(PendingEntry *) * n);
+	hash_seq_init(&st, pending);
+	while ((e = hash_seq_search(&st)) != NULL)
+	{
+		ents[k++] = e;
+		if (!e->del)
+			nput++;
+	}
+	vals = palloc(sizeof(char *) * n);
+	nulls = palloc(sizeof(bool) * n);
+	args = palloc(sizeof(Datum) * ri->natts);
 	initStringInfo(&sql);
-	appendStringInfo(&sql, "DELETE FROM %s WHERE ", ri->mirrorQualName);
-	for (int i = 0; i < ri->natts && i < keyTuple->natts; i++)
+
+	/* 1. remove every touched key (UPDATE, DELETE, initial-copy overlap) */
+	k = 0;
+	appendStringInfo(&sql, "DELETE FROM %s WHERE (", ri->mirrorQualName);
+	for (int i = 0; i < ri->natts; i++)
 	{
 		if (!ri->isKey[i])
 			continue;
-		appendStringInfo(&sql, "%s%s = $%d", n ? " AND " : "",
-						 quote_identifier(ri->attNames[i]), n + 1);
-		types[n] = ri->attTypes[i];
-		vals[n] = keyTuple->val[i];
-		n++;
+		for (long j = 0; j < n; j++)
+		{
+			vals[j] = ents[j]->tup->val[i];
+			nulls[j] = false;
+		}
+		appendStringInfo(&sql, "%s%s", k ? ", " : "", quote_identifier(ri->attNames[i]));
+		args[k++] = text_array(vals, nulls, (int) n);
 	}
-	exec_with_text_params(sql.data, n, types, vals);
-}
+	appendStringInfoString(&sql, ") IN (");
+	append_unnest_select(&sql, ri, true);
+	appendStringInfoChar(&sql, ')');
+	run_array_sql(sql.data, ri->nkeys, args);
 
-/*
- * Upsert as DELETE-by-key + INSERT. Iceberg tables have no unique
- * constraints, so INSERT .. ON CONFLICT is not available.
- * Unchanged-TOAST columns ('u') are not expected: the heap should use
- * REPLICA IDENTITY FULL, or the mirror update fetches the old value.
- */
-static void
-apply_upsert(RelInfo *ri, DecodedTuple *newTuple)
-{
-	StringInfoData cols;
-	StringInfoData params;
-	Oid		   *types = palloc(sizeof(Oid) * ri->natts);
-	char	  **vals = palloc(sizeof(char *) * ri->natts);
-	StringInfoData sql;
+	if (nput == 0)
+		return;
 
-	for (int i = 0; i < ri->natts && i < newTuple->natts; i++)
-		if (newTuple->kind[i] == 'u')
-			ereport(ERROR,
-					(errmsg("lake_sync: unchanged TOAST value for column \"%s\"",
-							ri->attNames[i]),
-					 errhint("ALTER TABLE ... REPLICA IDENTITY FULL on the heap table.")));
-
-	/* remove any existing row with this key (UPDATE, or initial-copy overlap) */
-	apply_delete(ri, newTuple);
-
-	initStringInfo(&cols);
-	initStringInfo(&params);
-	for (int i = 0; i < ri->natts && i < newTuple->natts; i++)
+	/* 2. insert the final version of every surviving row */
+	resetStringInfo(&sql);
+	appendStringInfo(&sql, "INSERT INTO %s (", ri->mirrorQualName);
+	for (int i = 0; i < ri->natts; i++)
 	{
-		appendStringInfo(&cols, "%s%s", i ? ", " : "", quote_identifier(ri->attNames[i]));
-		appendStringInfo(&params, "%s$%d", i ? ", " : "", i + 1);
-		types[i] = ri->attTypes[i];
-		vals[i] = newTuple->val[i];	/* NULL for kind 'n' */
+		int			m = 0;
+
+		/* heap-only column (mirror DDL lagging or failed): leave it out */
+		if (!ri->onMirror[i])
+			continue;
+		for (long j = 0; j < n; j++)
+		{
+			DecodedTuple *t = ents[j]->tup;
+
+			if (ents[j]->del)
+				continue;
+			if (i < t->natts && t->kind[i] == 't')
+			{
+				vals[m] = t->val[i];
+				nulls[m] = false;
+			}
+			else
+			{
+				vals[m] = NULL;
+				nulls[m] = true;
+			}
+			m++;
+		}
+		appendStringInfo(&sql, "%s%s", ncols ? ", " : "", quote_identifier(ri->attNames[i]));
+		args[ncols++] = text_array(vals, nulls, nput);
 	}
-	initStringInfo(&sql);
-	appendStringInfo(&sql, "INSERT INTO %s (%s) VALUES (%s)",
-					 ri->mirrorQualName, cols.data, params.data);
-	exec_with_text_params(sql.data, ri->natts, types, vals);
+	appendStringInfoString(&sql, ") ");
+	append_unnest_select(&sql, ri, false);
+	run_array_sql(sql.data, ncols, args);
 }
 
 /* ---- apply_changes(regclass, int) -------------------------------------- */
@@ -338,6 +468,7 @@ apply_changes_core(Oid heapOid, int32 maxChanges, int64 *peekedOut, char **lastL
 	char	   *pub = NULL;
 	Oid			mirrorOid = InvalidOid;
 	RelInfo    *ri;
+	HTAB	   *pending;
 	char	   *lastLsn = NULL;
 	uint64		nrows;
 	SPITupleTable *tuptable;
@@ -376,6 +507,7 @@ apply_changes_core(Oid heapOid, int32 maxChanges, int64 *peekedOut, char **lastL
 	}
 
 	ri = load_relinfo(heapOid, mirrorOid);
+	pending = pending_create();
 
 	/* peek (do not consume) the next batch of pgoutput messages */
 	resetStringInfo(&q);
@@ -425,7 +557,7 @@ apply_changes_core(Oid heapOid, int32 maxChanges, int64 *peekedOut, char **lastL
 					if (get_u8(&c) != 'N')
 						elog(ERROR, "lake_sync: bad INSERT message");
 					t = read_tuple(&c);
-					apply_upsert(ri, t);
+					pending_set(pending, ri, t, false);
 					applied++;
 					break;
 				}
@@ -447,8 +579,8 @@ apply_changes_core(Oid heapOid, int32 maxChanges, int64 *peekedOut, char **lastL
 					newT = read_tuple(&c);
 					/* key changed: drop the old key first */
 					if (oldT)
-						apply_delete(ri, oldT);
-					apply_upsert(ri, newT);
+						pending_set(pending, ri, oldT, true);
+					pending_set(pending, ri, newT, false);
 					applied++;
 					break;
 				}
@@ -459,13 +591,16 @@ apply_changes_core(Oid heapOid, int32 maxChanges, int64 *peekedOut, char **lastL
 					(void) get_u32(&c);
 					(void) get_u8(&c);	/* 'K' or 'O' */
 					t = read_tuple(&c);
-					apply_delete(ri, t);
+					pending_set(pending, ri, t, true);
 					applied++;
 					break;
 				}
 			case 'T':
 				{
-					/* TRUNCATE */
+					/* TRUNCATE: write out earlier changes first to keep order */
+					flush_pending(pending, ri);
+					hash_destroy(pending);
+					pending = pending_create();
 					resetStringInfo(&q);
 					appendStringInfo(&q, "DELETE FROM %s", ri->mirrorQualName);
 					SPI_execute(q.data, false, 0);
@@ -477,6 +612,9 @@ apply_changes_core(Oid heapOid, int32 maxChanges, int64 *peekedOut, char **lastL
 				break;
 		}
 	}
+
+	flush_pending(pending, ri);
+	hash_destroy(pending);
 
 	/*
 	 * Record progress in the same transaction as the mirror writes. The slot
