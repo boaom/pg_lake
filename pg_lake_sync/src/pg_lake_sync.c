@@ -843,7 +843,8 @@ pg_lake_sync_main_worker(PG_FUNCTION_ARGS)
 			if (!lake_sync_try_table_lock(heapOid))
 				continue;
 
-			PG_TRY();
+			/* (2): START_TRANSACTION uses PG_TRY itself, avoid -Wshadow */
+			PG_TRY(2);
 			{
 				START_TRANSACTION();
 				{
@@ -868,7 +869,7 @@ pg_lake_sync_main_worker(PG_FUNCTION_ARGS)
 				}
 				END_TRANSACTION();
 			}
-			PG_CATCH();
+			PG_CATCH(2);
 			{
 				ErrorData  *edata;
 
@@ -881,7 +882,7 @@ pg_lake_sync_main_worker(PG_FUNCTION_ARGS)
 				FreeErrorData(edata);
 				continue;
 			}
-			PG_END_TRY();
+			PG_END_TRY(2);
 
 			lake_sync_release_table_lock(heapOid);
 		}
