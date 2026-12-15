@@ -203,6 +203,44 @@ plan_alter_table(AlterTableStmt *ats, Oid mirror, List **addCols, List **stmts)
 	}
 }
 
+/*
+ * Default expression of a heap column (or NULL), copied into the caller's
+ * context. *fast is atthasmissing: PG only uses a fast default for
+ * non-volatile defaults, so true means the expression gives the same value
+ * on the mirror as it gave on the heap.
+ */
+static char *
+column_default_sql(Oid heap, AttrNumber att, bool *fast)
+{
+	MemoryContext caller = CurrentMemoryContext;
+	Oid			types[2] = {OIDOID, INT2OID};
+	Datum		values[2];
+	char	   *res = NULL;
+
+	*fast = false;
+	values[0] = ObjectIdGetDatum(heap);
+	values[1] = Int16GetDatum(att);
+	if (SPI_connect() != SPI_OK_CONNECT)
+		elog(ERROR, "lake_sync: SPI_connect failed");
+	if (SPI_execute_with_args("SELECT pg_get_expr(d.adbin, d.adrelid), a.atthasmissing "
+							  "FROM pg_attribute a JOIN pg_attrdef d "
+							  "  ON d.adrelid = a.attrelid AND d.adnum = a.attnum "
+							  "WHERE a.attrelid = $1 AND a.attnum = $2",
+							  2, types, values, NULL, false, 1) == SPI_OK_SELECT &&
+		SPI_processed == 1)
+	{
+		bool		isnull;
+		char	   *s = SPI_getvalue(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1);
+		Datum		d = SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 2, &isnull);
+
+		*fast = !isnull && DatumGetBool(d);
+		if (s)
+			res = MemoryContextStrdup(caller, s);
+	}
+	SPI_finish();
+	return res;
+}
+
 static List *
 add_column_stmts(Oid heap, Oid mirror, List *addCols)
 {
@@ -224,6 +262,22 @@ add_column_stmts(Oid heap, Oid mirror, List *addCols)
 		stmts = lappend(stmts, psprintf("ALTER FOREIGN TABLE %s ADD COLUMN IF NOT EXISTS %s %s",
 										mq, quote_identifier(col),
 										format_type_with_typemod(typ, typmod)));
+
+		/* existing heap rows got the default; give existing mirror rows the same */
+		{
+			bool		fast;
+			char	   *def = column_default_sql(heap, att, &fast);
+
+			if (def != NULL && fast)
+				stmts = lappend(stmts, psprintf("UPDATE %s SET %s = (%s)::%s",
+												mq, quote_identifier(col), def,
+												format_type_with_typemod(typ, typmod)));
+			else if (def != NULL)
+				ereport(WARNING,
+						(errmsg("lake_sync: existing mirror rows keep NULL in new column \"%s\"", col),
+						 errdetail("The default is volatile or generated, so the heap was rewritten without logical changes."),
+						 errhint("Run lake_sync.reset_sync on the table to recopy it.")));
+		}
 	}
 	return stmts;
 }
