@@ -45,11 +45,14 @@ static int	SyncBatchSize = 10000;
 
 void		_PG_init(void);
 extern void lake_sync_router_init(void);
+extern void lake_sync_ddl_init(void);
+extern void lake_sync_process_pending_creates(void);
 
 void
 _PG_init(void)
 {
 	lake_sync_router_init();
+	lake_sync_ddl_init();
 
 	DefineCustomIntVariable("lake_sync.poll_interval_ms",
 							"Apply worker polling interval.",
@@ -563,6 +566,41 @@ pg_lake_sync_advance_slot(PG_FUNCTION_ARGS)
 
 /* ---- base worker ------------------------------------------------------- */
 
+#include "storage/lock.h"
+
+/*
+ * Per-table advisory lock shared with force_sync_proc / reset_sync_proc.
+ * Same tag as pg_advisory_lock(bigint) with key (LAKE_SYNC_LOCK_CLASS << 32) | heap.
+ */
+#define LAKE_SYNC_LOCK_CLASS 0x4C4B5359	/* "LKSY" */
+
+static void
+lake_sync_locktag(LOCKTAG *tag, Oid heapOid)
+{
+	uint64		key = ((uint64) LAKE_SYNC_LOCK_CLASS << 32) | (uint64) heapOid;
+
+	SET_LOCKTAG_ADVISORY(*tag, MyDatabaseId, (uint32) (key >> 32), (uint32) key, 1);
+}
+
+/* session lock, no wait: false if a force/reset currently owns the table */
+static bool
+lake_sync_try_table_lock(Oid heapOid)
+{
+	LOCKTAG		tag;
+
+	lake_sync_locktag(&tag, heapOid);
+	return LockAcquire(&tag, ExclusiveLock, true, true) != LOCKACQUIRE_NOT_AVAIL;
+}
+
+static void
+lake_sync_release_table_lock(Oid heapOid)
+{
+	LOCKTAG		tag;
+
+	lake_sync_locktag(&tag, heapOid);
+	(void) LockRelease(&tag, ExclusiveLock, true);
+}
+
 /* record an error on one table without killing the worker */
 static void
 mark_table_error(Oid heapOid, const char *msg)
@@ -612,6 +650,29 @@ pg_lake_sync_main_worker(PG_FUNCTION_ARGS)
 		MemoryContextReset(workerCtx);
 		CHECK_FOR_INTERRUPTS();
 
+		/* tables created with CREATE TABLE ... USING sync: create their mirrors first */
+		{
+			MemoryContext pendingOuter = CurrentMemoryContext;
+
+			PG_TRY();
+			{
+				lake_sync_process_pending_creates();
+			}
+			PG_CATCH();
+			{
+				ErrorData  *pendingErr;
+
+				MemoryContextSwitchTo(pendingOuter);
+				pendingErr = CopyErrorData();
+				FlushErrorState();
+				ereport(WARNING,
+						(errmsg("lake_sync: processing pending creates failed: %s",
+								pendingErr->message)));
+				FreeErrorData(pendingErr);
+			}
+			PG_END_TRY();
+		}
+
 		/* list the tables that need applying */
 		START_TRANSACTION();
 		{
@@ -639,6 +700,10 @@ pg_lake_sync_main_worker(PG_FUNCTION_ARGS)
 		{
 			Oid			heapOid = lfirst_oid(lc);
 			MemoryContext outer = CurrentMemoryContext;
+
+			/* a force_sync / reset_sync owns this table right now: skip it this round */
+			if (!lake_sync_try_table_lock(heapOid))
+				continue;
 
 			PG_TRY();
 			{
@@ -672,10 +737,15 @@ pg_lake_sync_main_worker(PG_FUNCTION_ARGS)
 				MemoryContextSwitchTo(outer);
 				edata = CopyErrorData();
 				FlushErrorState();
+				/* session locks survive abort: release before anything else can throw */
+				lake_sync_release_table_lock(heapOid);
 				mark_table_error(heapOid, edata->message);
 				FreeErrorData(edata);
+				continue;
 			}
 			PG_END_TRY();
+
+			lake_sync_release_table_lock(heapOid);
 		}
 
 		LightSleep(SyncPollIntervalMs);

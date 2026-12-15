@@ -1,0 +1,367 @@
+/*
+ * task.c
+ *
+ * Runs one lake_sync maintenance task (create / reset / force) in a short-lived
+ * dynamic background worker, so that SQL can call them with a plain SELECT.
+ *
+ * Why a worker: the underlying procedures COMMIT several times (a logical slot
+ * cannot be created in a transaction that has already written, and the slot may
+ * only advance after the apply transaction committed). A function called from a
+ * user's SELECT cannot commit.
+ *
+ * How: the worker connects back to its own database over the local unix socket
+ * with libpq and runs "CALL ..." there, exactly like a psql client would. This
+ * gives the procedure a normal top-level, non-atomic execution context (portal,
+ * snapshots, resource owners). Emulating that inside the worker with SPI or a
+ * hand-built portal failed (missing outer snapshot) or crashed (SIGSEGV after
+ * the procedure's COMMIT). The worker only records the outcome in
+ * lake_sync.task_results; the caller waits for it and re-raises its error.
+ *
+ * Requirement: local socket connections for the calling role must not need a
+ * password (trust / peer), see pg_hba.conf.
+ *
+ * The worker only sees committed data, so a table created in the caller's own
+ * still-open transaction is not visible to it.
+ */
+#include "postgres.h"
+
+#include "access/xact.h"
+#include "catalog/pg_type.h"
+#include "commands/dbcommands.h"
+#include "executor/spi.h"
+#include "fmgr.h"
+#include "lib/stringinfo.h"
+#include "miscadmin.h"
+#include "pgstat.h"
+#include "postmaster/bgworker.h"
+#include "postmaster/postmaster.h"
+#include "storage/ipc.h"
+#include "tcop/tcopprot.h"
+#include "utils/acl.h"
+#include "utils/builtins.h"
+#include "utils/memutils.h"
+#include "utils/snapmgr.h"
+
+#include "libpq-fe.h"
+
+PG_FUNCTION_INFO_V1(pg_lake_sync_run_task);
+
+PGDLLEXPORT void lake_sync_task_main(Datum main_arg);
+extern bool lake_sync_run_task(const char *op, Oid heap, const char *arg,
+							   Oid userid, char **errmsg);
+
+typedef struct TaskPayload
+{
+	Oid			dboid;
+	Oid			userid;
+	Oid			heap;
+	int64		taskId;
+	char		op[16];
+	char		arg[32];
+} TaskPayload;
+
+StaticAssertDecl(sizeof(TaskPayload) <= BGW_EXTRALEN, "lake_sync task payload too large");
+
+static int64 TaskCounter = 0;
+
+/* ---- worker side -------------------------------------------------------- */
+
+/* first entry of unix_socket_directories, or /tmp */
+static char *
+first_socket_dir(void)
+{
+	const char *dirs = Unix_socket_directories;
+	const char *comma;
+
+	if (dirs == NULL || dirs[0] == '\0')
+		return pstrdup("/tmp");
+	while (*dirs == ' ')
+		dirs++;
+	comma = strchr(dirs, ',');
+	return comma ? pnstrdup(dirs, comma - dirs) : pstrdup(dirs);
+}
+
+/*
+ * Run sql as a regular client session of this database. Throws on failure.
+ * Must be called outside a transaction.
+ */
+static void
+run_via_libpq(const TaskPayload *p, const char *sql)
+{
+	char	   *dbname;
+	char	   *username;
+	char	   *host;
+	char		port[16];
+	const char *keys[6];
+	const char *vals[6];
+	PGconn	   *conn;
+	PGresult   *res;
+
+	/* catalog lookups need a transaction; keep the strings past its end */
+	StartTransactionCommand();
+	{
+		MemoryContext old = MemoryContextSwitchTo(TopMemoryContext);
+		char	   *d = get_database_name(p->dboid);
+
+		if (d == NULL)
+			elog(ERROR, "lake_sync: database %u does not exist", p->dboid);
+		dbname = pstrdup(d);
+		username = pstrdup(GetUserNameFromId(p->userid, false));
+		host = first_socket_dir();
+		MemoryContextSwitchTo(old);
+	}
+	CommitTransactionCommand();
+
+	snprintf(port, sizeof(port), "%d", PostPortNumber);
+	keys[0] = "host";				vals[0] = host;
+	keys[1] = "port";				vals[1] = port;
+	keys[2] = "dbname";			vals[2] = dbname;
+	keys[3] = "user";				vals[3] = username;
+	keys[4] = "application_name";	vals[4] = "pg_lake_sync task";
+	keys[5] = NULL;					vals[5] = NULL;
+
+	conn = PQconnectdbParams(keys, vals, 0);
+	if (conn == NULL || PQstatus(conn) != CONNECTION_OK)
+	{
+		char	   *m = pstrdup(conn ? PQerrorMessage(conn) : "out of memory");
+
+		if (conn)
+			PQfinish(conn);
+		elog(ERROR, "lake_sync: could not connect back to database \"%s\": %s", dbname, m);
+	}
+
+	res = PQexec(conn, sql);
+	if (PQresultStatus(res) != PGRES_COMMAND_OK && PQresultStatus(res) != PGRES_TUPLES_OK)
+	{
+		const char *primary = PQresultErrorField(res, PG_DIAG_MESSAGE_PRIMARY);
+		char	   *m = pstrdup(primary ? primary : PQerrorMessage(conn));
+
+		PQclear(res);
+		PQfinish(conn);
+		elog(ERROR, "%s", m);
+	}
+	PQclear(res);
+	PQfinish(conn);
+}
+
+void
+lake_sync_task_main(Datum main_arg)
+{
+	TaskPayload p;
+	bool		ok = true;
+	char	   *msg = NULL;
+	MemoryContext ctx;
+	Oid			types[3] = {INT8OID, BOOLOID, TEXTOID};
+	Datum		values[3];
+	char		nulls[3] = {' ', ' ', ' '};
+
+	pqsignal(SIGTERM, die);
+	BackgroundWorkerUnblockSignals();
+
+	memcpy(&p, MyBgworkerEntry->bgw_extra, sizeof(p));
+	BackgroundWorkerInitializeConnectionByOid(p.dboid, p.userid, 0);
+	ctx = CurrentMemoryContext;
+
+	PG_TRY();
+	{
+		StringInfoData sql;
+
+		initStringInfo(&sql);
+		if (strcmp(p.op, "create") == 0)
+			appendStringInfo(&sql, "CALL lake_sync.create_sync_proc(%u::oid::regclass, %s)",
+							 p.heap, quote_literal_cstr(p.arg[0] ? p.arg : "duckdb"));
+		else if (strcmp(p.op, "reset") == 0)
+			appendStringInfo(&sql, "CALL lake_sync.reset_sync_proc(%u::oid::regclass)", p.heap);
+		else if (strcmp(p.op, "force") == 0)
+			appendStringInfo(&sql, "CALL lake_sync.force_sync_proc(%u::oid::regclass, %d, 0::bigint)",
+							 p.heap, p.arg[0] ? atoi(p.arg) : 1000);
+		else
+			elog(ERROR, "lake_sync: unknown task \"%s\"", p.op);
+
+		pgstat_report_activity(STATE_RUNNING, sql.data);
+		run_via_libpq(&p, sql.data);
+		pgstat_report_activity(STATE_IDLE, NULL);
+	}
+	PG_CATCH();
+	{
+		ErrorData  *edata;
+
+		MemoryContextSwitchTo(ctx);
+		edata = CopyErrorData();
+		FlushErrorState();
+		if (IsTransactionState())
+			AbortCurrentTransaction();
+		ok = false;
+		msg = pstrdup(edata->message);
+		FreeErrorData(edata);
+	}
+	PG_END_TRY();
+
+	/* report the outcome to the waiting caller */
+	values[0] = Int64GetDatum(p.taskId);
+	values[1] = BoolGetDatum(ok);
+	if (msg != NULL)
+		values[2] = CStringGetTextDatum(msg);
+	else
+	{
+		values[2] = (Datum) 0;
+		nulls[2] = 'n';
+	}
+
+	SetCurrentStatementStartTimestamp();
+	StartTransactionCommand();
+	SPI_connect();
+	PushActiveSnapshot(GetTransactionSnapshot());
+	SPI_execute_with_args("INSERT INTO lake_sync.task_results (task_id, ok, message) VALUES ($1, $2, $3)",
+						  3, types, values, nulls, false, 0);
+	PopActiveSnapshot();
+	SPI_finish();
+	CommitTransactionCommand();
+
+	proc_exit(0);
+}
+
+/* ---- caller side -------------------------------------------------------- */
+
+/* read (and consume) the worker's outcome; must run inside a transaction */
+static bool
+read_task_result(int64 taskId, char **errmsg)
+{
+	MemoryContext callerCtx = CurrentMemoryContext;
+	Oid			types[1] = {INT8OID};
+	Datum		values[1];
+	bool		ok = false;
+
+	if (SPI_connect() != SPI_OK_CONNECT)
+	{
+		*errmsg = pstrdup("lake_sync: SPI_connect failed");
+		return false;
+	}
+
+	/*
+	 * Drop results nobody collected. A failed task always leaves its row: the
+	 * caller deletes it below, then re-raises the error, which rolls the delete
+	 * back. The caller reads its result right after the worker exits, so a
+	 * short window is enough.
+	 */
+	(void) SPI_execute("DELETE FROM lake_sync.task_results WHERE finished_at < now() - interval '5 minutes'",
+					   false, 0);
+
+	values[0] = Int64GetDatum(taskId);
+	if (SPI_execute_with_args("DELETE FROM lake_sync.task_results WHERE task_id = $1 RETURNING ok, message",
+							  1, types, values, NULL, false, 0) == SPI_OK_DELETE_RETURNING &&
+		SPI_processed == 1)
+	{
+		bool		isnull;
+
+		ok = DatumGetBool(SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull));
+		if (!ok)
+		{
+			char	   *m = SPI_getvalue(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 2);
+
+			*errmsg = MemoryContextStrdup(callerCtx, m ? m : "lake_sync task failed");
+		}
+	}
+	else
+		*errmsg = MemoryContextStrdup(callerCtx,
+									  "lake_sync task finished without a result (worker crashed?)");
+	SPI_finish();
+	return ok;
+}
+
+/*
+ * Run one task and wait for it. Returns true on success; on failure returns
+ * false with a palloc'd message in *errmsg. Does not throw for task errors.
+ * Must be called inside a transaction (it reads the result with SPI).
+ */
+bool
+lake_sync_run_task(const char *op, Oid heap, const char *arg, Oid userid, char **errmsg)
+{
+	TaskPayload payload;
+	BackgroundWorker worker;
+	BackgroundWorkerHandle *handle;
+	volatile BgwHandleStatus status = BGWH_NOT_YET_STARTED;
+	pid_t		pid;
+
+	*errmsg = NULL;
+	if (strcmp(op, "create") != 0 && strcmp(op, "reset") != 0 && strcmp(op, "force") != 0)
+	{
+		*errmsg = psprintf("lake_sync: unknown task \"%s\"", op);
+		return false;
+	}
+	if (arg != NULL && strlen(arg) >= sizeof(payload.arg))
+	{
+		*errmsg = pstrdup("lake_sync: task argument too long");
+		return false;
+	}
+
+	memset(&payload, 0, sizeof(payload));
+	payload.dboid = MyDatabaseId;
+	payload.userid = userid;
+	payload.heap = heap;
+	payload.taskId = ((int64) MyProcPid << 32) | (++TaskCounter & 0xFFFFFFFF);
+	strlcpy(payload.op, op, sizeof(payload.op));
+	if (arg != NULL)
+		strlcpy(payload.arg, arg, sizeof(payload.arg));
+
+	memset(&worker, 0, sizeof(worker));
+	worker.bgw_flags = BGWORKER_SHMEM_ACCESS | BGWORKER_BACKEND_DATABASE_CONNECTION;
+	worker.bgw_start_time = BgWorkerStart_RecoveryFinished;
+	worker.bgw_restart_time = BGW_NEVER_RESTART;
+	snprintf(worker.bgw_library_name, BGW_MAXLEN, "pg_lake_sync");
+	snprintf(worker.bgw_function_name, BGW_MAXLEN, "lake_sync_task_main");
+	snprintf(worker.bgw_name, BGW_MAXLEN, "pg_lake_sync %s task", op);
+	snprintf(worker.bgw_type, BGW_MAXLEN, "pg_lake_sync task");
+	worker.bgw_notify_pid = MyProcPid;
+	memcpy(worker.bgw_extra, &payload, sizeof(payload));
+
+	if (!RegisterDynamicBackgroundWorker(&worker, &handle))
+	{
+		*errmsg = pstrdup("lake_sync: could not register a background worker (increase max_worker_processes)");
+		return false;
+	}
+
+	PG_TRY();
+	{
+		status = WaitForBackgroundWorkerStartup(handle, &pid);
+		if (status == BGWH_STARTED)
+			status = WaitForBackgroundWorkerShutdown(handle);
+	}
+	PG_CATCH();
+	{
+		/* cancelled while waiting: do not leave the task running */
+		TerminateBackgroundWorker(handle);
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+
+	if (status == BGWH_POSTMASTER_DIED)
+	{
+		*errmsg = pstrdup("lake_sync: postmaster died while waiting for a task");
+		return false;
+	}
+
+	return read_task_result(payload.taskId, errmsg);
+}
+
+/* lake_sync.run_task(op text, heap regclass, arg text) */
+Datum
+pg_lake_sync_run_task(PG_FUNCTION_ARGS)
+{
+	char	   *op = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	Oid			heap = PG_GETARG_OID(1);
+	char	   *arg = PG_ARGISNULL(2) ? NULL : text_to_cstring(PG_GETARG_TEXT_PP(2));
+	char	   *err = NULL;
+
+	if (GetTopTransactionIdIfAny() != InvalidTransactionId)
+		ereport(ERROR,
+				(errcode(ERRCODE_ACTIVE_SQL_TRANSACTION),
+				 errmsg("lake_sync task cannot run in a transaction that has already written"),
+				 errhint("Call it in its own transaction, after the table creation has committed.")));
+
+	if (!lake_sync_run_task(op, heap, arg, GetUserId(), &err))
+		ereport(ERROR,
+				(errcode(ERRCODE_INTERNAL_ERROR),
+				 errmsg_internal("%s", err ? err : "lake_sync task failed")));
+	PG_RETURN_VOID();
+}
