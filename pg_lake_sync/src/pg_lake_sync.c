@@ -19,6 +19,7 @@
 #include "funcapi.h"
 #include "miscadmin.h"
 #include "access/xact.h"
+#include "access/xlog.h"
 #include "catalog/pg_type.h"
 #include "executor/spi.h"
 #include "lib/stringinfo.h"
@@ -664,6 +665,19 @@ pg_lake_sync_apply_changes_ex(PG_FUNCTION_ARGS)
 	TupleDesc	td;
 	Datum		vals[2];
 	bool		nulls[2] = {false, false};
+
+	/*
+	 * Logical decoding only reads WAL that has been flushed. With
+	 * synchronous_commit = off (or any commit whose WAL the walwriter has not
+	 * flushed yet) the caller's just-committed changes are still in the WAL
+	 * buffers, the peek returns nothing, and force_sync would stop at once
+	 * (peeked = 0) without catching up. Flush everything inserted so far, so
+	 * force_sync really waits until the mirror has the caller's changes. This
+	 * is a no-op when the WAL is already flushed. Only the force path calls
+	 * apply_changes_ex; the background worker keeps polling as before.
+	 */
+	if (!RecoveryInProgress())
+		XLogFlush(GetXLogInsertRecPtr());
 
 	applied = apply_changes_core(PG_GETARG_OID(0), PG_GETARG_INT32(1), &peeked, NULL);
 	if (get_call_result_type(fcinfo, NULL, &td) != TYPEFUNC_COMPOSITE)
