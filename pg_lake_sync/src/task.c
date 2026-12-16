@@ -212,6 +212,18 @@ lake_sync_task_main(Datum main_arg)
 	StartTransactionCommand();
 	SPI_connect();
 	PushActiveSnapshot(GetTransactionSnapshot());
+	/*
+	 * Clean up here, in the worker's own session, so that the caller only has to
+	 * SELECT: a row with the same id (pid reuse) and results nobody collected.
+	 */
+	{
+		Oid			delTypes[1] = {INT8OID};
+		Datum		delValues[1];
+
+		delValues[0] = Int64GetDatum(p.taskId);
+		SPI_execute_with_args("DELETE FROM lake_sync.task_results WHERE task_id = $1 OR finished_at < now() - interval '5 minutes'",
+							  1, delTypes, delValues, NULL, false, 0);
+	}
 	SPI_execute_with_args("INSERT INTO lake_sync.task_results (task_id, ok, message) VALUES ($1, $2, $3)",
 						  3, types, values, nulls, false, 0);
 	PopActiveSnapshot();
@@ -231,6 +243,7 @@ read_task_result(int64 taskId, char **errmsg)
 	Oid			types[1] = {INT8OID};
 	Datum		values[1];
 	bool		ok = false;
+	int			rc;
 
 	if (SPI_connect() != SPI_OK_CONNECT)
 	{
@@ -239,17 +252,20 @@ read_task_result(int64 taskId, char **errmsg)
 	}
 
 	/*
-	 * Drop results nobody collected. A failed task always leaves its row: the
-	 * caller deletes it below, then re-raises the error, which rolls the delete
-	 * back. The caller reads its result right after the worker exits, so a
-	 * short window is enough.
+	 * Read only on purpose. The caller may be a plpgsql loop (rebuild_sync_tables)
+	 * that runs several tasks in one transaction; a write here would give it an xid
+	 * and the next task would be rejected as "already written". Rows nobody
+	 * collected are removed by the worker in its own session.
+	 *
+	 * The worker committed after the caller's snapshot was taken, so look with a
+	 * fresh one.
 	 */
-	(void) SPI_execute("DELETE FROM lake_sync.task_results WHERE finished_at < now() - interval '5 minutes'",
-					   false, 0);
-
 	values[0] = Int64GetDatum(taskId);
-	if (SPI_execute_with_args("DELETE FROM lake_sync.task_results WHERE task_id = $1 RETURNING ok, message",
-							  1, types, values, NULL, false, 0) == SPI_OK_DELETE_RETURNING &&
+	PushActiveSnapshot(GetLatestSnapshot());
+	rc = SPI_execute_with_args("SELECT ok, message FROM lake_sync.task_results WHERE task_id = $1",
+							   1, types, values, NULL, true, 0);
+	PopActiveSnapshot();
+	if (rc == SPI_OK_SELECT &&
 		SPI_processed == 1)
 	{
 		bool		isnull;
