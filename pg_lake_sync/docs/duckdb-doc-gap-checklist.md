@@ -30,6 +30,14 @@
   - 未验证：`force_sync` 是函数，没有单独的存储过程（CALL）版本，所以原清单里“CALL 是否兼容”这一项没有单独测。
 
 - [ ] **G4 列存表 `USING duckdb`（属于 pg_lake_table，不在 pg_lake_sync 内）**
+  - 排查结论（2026-12-16，只读）：**当前版本没有 `duckdb` 表访问方法，不是部署问题。** 下面 11 个子项在当前版本里都无法按文档的写法测，所以都没打勾。
+    - 远端 `pg_am` 里只有 `iceberg` 和 `pg_lake_iceberg` 两个表访问方法，都指向 `lake_iceberg.pg_lake_iceberg_am_handler`，没有 `duckdb`。`CREATE TABLE ... USING duckdb` 报 `access method "duckdb" does not exist`。
+    - 远端源码 `/data/build/pg_lake`（`a573f203`，2026-12-14）全目录搜 `CREATE ACCESS METHOD`，只有 `iceberg` 和 `pg_lake_iceberg`。`access_method.c` 的注释写着当前只支持 `pg_lake_iceberg`。
+    - 扩展和库文件齐全：`pg_lake`、`pg_lake_table`、`pg_lake_iceberg` 等是 3.8，`pg_lake_sync` 是 1.12，不存在漏装或漏升级。
+    - DuckDB 在源码里只是查询下推的执行引擎（EXPLAIN 里的 `Engine: DuckDB`），不是表的存储方式。
+    - 镜像表的建表语句写死了 `USING iceberg`，`mirror_storage = 'duckdb'` 只影响 `sync_tables.mirror_storage_type` 这一列。
+  - 未验证：只查了这一个检出版本，没有查其他分支或上游。文档描述的可能是别家云厂商自己的功能，这只是推测，没有核实。
+  - 需要决定：文档里的列存表一章是删掉、改成 `USING iceberg` 的写法，还是在 pg_lake_table 里补上 `duckdb` 访问方法。
   - 现状：远端 `access method "duckdb" does not exist`，T16、T17、T18 没测成，T20 里的 `doc_sales` 报错也由它引起。
   - 先要弄清：是远端没装 `pg_lake_table`，还是版本不含该访问方法。
   - 子项：
