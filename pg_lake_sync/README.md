@@ -21,7 +21,7 @@ M2: crash-safe slot advance (advance after apply commit), `pause_sync`, `resume_
 
 ## Use
     CALL lake_sync.create_sync('public.orders'::regclass);
-    SELECT * FROM lake_sync.sync_status;
+    SELECT * FROM lake_sync.sync_status;   -- also available as pg_catalog.sync_status (1.12+)
 
 ## Known limitations (M1)
 1. (fixed in M2) Slot is now advanced in a separate transaction after the apply commit;
