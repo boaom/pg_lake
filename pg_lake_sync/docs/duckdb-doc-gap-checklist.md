@@ -134,4 +134,4 @@
 - 远端日志里有大量 `pg_lake_iceberg: object store catalog export failed: ... object_store_catalog_location_prefix is not set`（约 4437 条），和同步功能无关，但会让日志变大。
 - `demo` 的复制槽 `lake_sync_26647` 显示 `active = f`，同步状态仍是 ACTIVE，尚未确认是不是正常行为。
 - 段首页长页头（`page offset 40`）分支还没有真正跑到。
-- 本地领先 `origin/main` 的提交未推送（1.12 提交 c6fb113 之后为 5 个）。
+- 本地领先 `origin/main` 的提交尚未推送。
