@@ -20,6 +20,7 @@
 #include "miscadmin.h"
 #include "access/xact.h"
 #include "access/xlog.h"
+#include "access/xlog_internal.h"
 #include "catalog/pg_type.h"
 #include "executor/spi.h"
 #include "lib/stringinfo.h"
@@ -677,7 +678,24 @@ pg_lake_sync_apply_changes_ex(PG_FUNCTION_ARGS)
 	 * apply_changes_ex; the background worker keeps polling as before.
 	 */
 	if (!RecoveryInProgress())
-		XLogFlush(GetXLogInsertRecPtr());
+	{
+		XLogRecPtr	flushPtr = GetXLogInsertRecPtr();
+
+		/*
+		 * If the previous record ended exactly at a page end, the insert position
+		 * is already past the next page header (short header, or the long header
+		 * on the first page of a segment). That position is not a record boundary
+		 * and XLogFlush cannot satisfy it ("xlog flush request ... is not
+		 * satisfied"). The previous record ends at the page start, so flush up to
+		 * there instead.
+		 */
+		if (XLogSegmentOffset(flushPtr, wal_segment_size) == SizeOfXLogLongPHD ||
+			(XLogSegmentOffset(flushPtr, wal_segment_size) != 0 &&
+			 (flushPtr % XLOG_BLCKSZ) == SizeOfXLogShortPHD))
+			flushPtr -= flushPtr % XLOG_BLCKSZ;
+
+		XLogFlush(flushPtr);
+	}
 
 	applied = apply_changes_core(PG_GETARG_OID(0), PG_GETARG_INT32(1), &peeked, NULL);
 	if (get_call_result_type(fcinfo, NULL, &td) != TYPEFUNC_COMPOSITE)
