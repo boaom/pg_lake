@@ -19,9 +19,13 @@
 
 - 云厂商镜像存储是 DuckDB 原生文件(`mirror_storage_type = duckdb`);pg_lake 的存储是 Iceberg/Parquet(对象存储或本地文件)。镜像表实现为 `*_duckdb_sync` 的 pg_lake Iceberg 表。
 - 云厂商 `USING duckdb` 列存表 在 pg_lake 里对应 `USING iceberg`。1.15 起 `src/ddl_hook.c` 把 `CREATE TABLE ... USING duckdb` 和 `CREATE TABLE ... USING duckdb AS SELECT` 改写成 `USING iceberg`,所以文档的写法可以直接用。pg_lake_sync 最后加载,它的 ProcessUtility 钩子先于 pg_lake_table 的钩子执行。仍有差异,都由 pg_lake_table 决定:
-  - `ALTER COLUMN ... TYPE` 不支持;
+  - `ALTER COLUMN ... TYPE` 只支持 Iceberg 的类型提升:int2 → int4 → int8、float4 → float8,以及 scale 不变时加大 numeric 精度。其他改法都报错;
   - 不带精度的 `numeric` 存成 double precision;
-  - 相关子查询 UPDATE 不报 `require full query pushdown`。
+  - `char(n)` 值带尾部空格存储,DuckDB 把它当作 VARCHAR 比较。
+- 1.17 起,UPDATE / DELETE 列存表要求整条下推(文档 Q3)。
+  - 检查(`src/router.c` 的 planner 钩子):用 pg_lake_table 导出的 `CollectNotShippableObjects` 收集不能下推的对象,包括 heap 表、DuckDB 没有的函数和操作符、混用查询引擎;再加上 `WITH` 里的数据修改语句。出现任何一项就报 `require full query pushdown`。SQL 语法类原因不算,因为普通 DELETE 也会报 "Empty target list"。
+  - 范围:只检查登记在 `lake_sync.column_store_tables` 里的表。`src/ddl_hook.c` 在 USING duckdb 建表之后登记,在 DROP / DROP OWNED 之后清理。清理不能放在 `sql_drop` 里,因为这个事件触发器不报告 pg_lake 外表。
+  - 1.17 之前建的列存表没有登记,保持 pg_lake 原来的行为。
 - 需要 `pgduck_server` 与 `pg_lake_iceberg.default_location_prefix`(可用本地路径或 MinIO 代替 S3)。
 
 ## 3. 扩展结构
@@ -48,6 +52,8 @@ pg_lake_sync/
 1.15 新增:`sync_tables.spool_lsn`、`lake_sync.slot_pool(slot_name, publication_name, consumed_lsn, created_at)`、`lake_sync.change_spool(heap_table_oid, seq, lsn, data)`。
 
 1.16 新增:`lake_sync.publication_publish_gencols(pub)`,PG 18 及以上给本扩展的发布设 `publish_generated_columns = stored`;`pool_prepare` 改为在 PG 18 及以上带这个选项建共享发布。
+
+1.17 新增:`lake_sync.column_store_tables(relid, created_at)`,PUBLIC 只读;`lake_sync.on_sql_drop()` 改为 SECURITY DEFINER。1.9 起,非超级用户 DROP TABLE 会报 `permission denied for table pending_creates`。
 
 ## 5. 同步引擎
 

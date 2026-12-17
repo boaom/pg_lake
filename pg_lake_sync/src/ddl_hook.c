@@ -22,7 +22,15 @@
  * (DuckDB column-store tables, DuckDB 加速功能.md 列存表) are rewritten to
  * USING iceberg before pg_lake_table's own utility hook sees them, so they
  * become pg_lake iceberg tables (relkind 'f') with query pushdown. pg_lake_table
- * itself rejects TEMP and UNLOGGED variants and ALTER COLUMN ... TYPE.
+ * itself rejects TEMP and UNLOGGED variants, and ALTER COLUMN ... TYPE except
+ * the Iceberg type promotions (int2 -> int4 -> int8, float4 -> float8, wider
+ * numeric precision at the same scale).
+ *
+ * Since 1.17 every table created this way is listed in
+ * lake_sync.column_store_tables (registered after the utility command runs, and
+ * removed after DROP / DROP OWNED, because sql_drop does not report pg_lake
+ * foreign tables). router.c requires full query pushdown for UPDATE / DELETE on
+ * listed tables. With the 1.17 library on an older schema nothing is listed.
  *
  * CREATE EXTENSION pg_lake CASCADE also installs pg_lake_sync (only with
  * CASCADE, so a pg_dump restore that creates each extension separately is not
@@ -56,6 +64,7 @@
 #include "utils/snapmgr.h"
 
 #include "pg_extension_base/base_workers.h"
+#include "pg_lake/util/rel_utils.h"
 
 extern bool lake_sync_run_task(const char *op, Oid heap, const char *arg,
 							   Oid userid, char **errmsg);
@@ -70,6 +79,89 @@ static bool
 is_duckdb_am(const char *am)
 {
 	return am != NULL && pg_strcasecmp(am, "duckdb") == 0;
+}
+
+/*
+ * lake_sync.column_store_tables (1.17) lists the tables created with CREATE
+ * TABLE ... USING duckdb, so the planner hook (router.c) can tell a column-store
+ * table from a plain pg_lake Iceberg table: UPDATE and DELETE on a column-store
+ * table must be pushdownable as a whole. Returns the registry's oid, or
+ * InvalidOid when pg_lake_sync is not installed or not yet updated to 1.17
+ * (a new library with an old schema registers nothing).
+ */
+Oid			lake_sync_column_store_registry(void);
+
+Oid
+lake_sync_column_store_registry(void)
+{
+	Oid			nsp;
+
+	if (!OidIsValid(get_extension_oid("pg_lake_sync", true)))
+		return InvalidOid;
+	nsp = get_namespace_oid("lake_sync", true);
+	if (!OidIsValid(nsp))
+		return InvalidOid;
+	return get_relname_relid("column_store_tables", nsp);
+}
+
+/* run sql (with relid as $1 when valid) on the registry, as superuser */
+static void
+column_store_exec(const char *sql, Oid relid)
+{
+	Oid			saveUser;
+	int			saveSec;
+	Oid			types[1] = {OIDOID};
+	Datum		values[1];
+	int			rc;
+
+	GetUserIdAndSecContext(&saveUser, &saveSec);
+	/* ordinary users have no write right on the registry */
+	SetUserIdAndSecContext(BOOTSTRAP_SUPERUSERID, saveSec | SECURITY_LOCAL_USERID_CHANGE);
+	if (SPI_connect() != SPI_OK_CONNECT)
+		elog(ERROR, "lake_sync: SPI_connect failed");
+	if (OidIsValid(relid))
+	{
+		values[0] = ObjectIdGetDatum(relid);
+		rc = SPI_execute_with_args(sql, 1, types, values, NULL, false, 0);
+	}
+	else
+		rc = SPI_execute(sql, false, 0);
+	if (rc < 0)
+		elog(ERROR, "lake_sync: cannot update lake_sync.column_store_tables");
+	SPI_finish();
+	SetUserIdAndSecContext(saveUser, saveSec);
+}
+
+/* after CREATE TABLE ... USING duckdb: list the new table */
+static void
+column_store_register(RangeVar *rel)
+{
+	Oid			relid;
+
+	if (!OidIsValid(lake_sync_column_store_registry()))
+		return;
+	CommandCounterIncrement();	/* see the new table */
+	relid = RangeVarGetRelid(rel, NoLock, true);
+	if (!OidIsValid(relid) || !IsPgLakeIcebergForeignTableById(relid))
+		return;
+	column_store_exec("INSERT INTO lake_sync.column_store_tables (relid) VALUES ($1) "
+					  "ON CONFLICT (relid) DO NOTHING", relid);
+}
+
+/*
+ * after any DROP: remove the rows of tables that no longer exist, before their
+ * oid can be reused. Not left to the sql_drop trigger, which does not see the
+ * pg_lake tables a DROP TABLE removes.
+ */
+static void
+column_store_forget_dropped(void)
+{
+	CommandCounterIncrement();
+	if (!OidIsValid(lake_sync_column_store_registry()))
+		return;
+	column_store_exec("DELETE FROM lake_sync.column_store_tables c WHERE NOT EXISTS "
+					  "(SELECT 1 FROM pg_catalog.pg_class r WHERE r.oid = c.relid)",
+					  InvalidOid);
 }
 
 /* replication slot of a dropped pg_lake_sync, dropped at commit (TopTransactionContext) */
@@ -560,6 +652,9 @@ lake_sync_process_utility(PlannedStmt *pstmt, const char *queryString,
 	List	   *mirrorStmts = NIL;
 	bool		installSync = false;
 
+	RangeVar   *duckdbRel = NULL;	/* new column-store table, registered after */
+	bool		duckdbIfNotExists = false;
+
 	/*
 	 * CREATE TABLE ... USING duckdb [AS ...] / (LIKE ...) USING duckdb: a
 	 * DuckDB column-store table. pg_lake_table implements it as a pg_lake
@@ -580,9 +675,28 @@ lake_sync_process_utility(PlannedStmt *pstmt, const char *queryString,
 			pstmt = copyObject(pstmt);
 		parsetree = pstmt->utilityStmt;
 		if (IsA(parsetree, CreateStmt))
-			((CreateStmt *) parsetree)->accessMethod = pstrdup("iceberg");
+		{
+			CreateStmt *dcs = (CreateStmt *) parsetree;
+
+			dcs->accessMethod = pstrdup("iceberg");
+			duckdbRel = dcs->relation;
+			duckdbIfNotExists = dcs->if_not_exists;
+		}
 		else
-			((CreateTableAsStmt *) parsetree)->into->accessMethod = pstrdup("iceberg");
+		{
+			CreateTableAsStmt *ctas = (CreateTableAsStmt *) parsetree;
+
+			ctas->into->accessMethod = pstrdup("iceberg");
+			if (ctas->objtype == OBJECT_TABLE)
+			{
+				duckdbRel = ctas->into->rel;
+				duckdbIfNotExists = ctas->if_not_exists;
+			}
+		}
+		/* IF NOT EXISTS on a table that is already there registers nothing */
+		if (duckdbRel != NULL && duckdbIfNotExists &&
+			OidIsValid(RangeVarGetRelid(duckdbRel, NoLock, true)))
+			duckdbRel = NULL;
 	}
 
 	if (IsA(parsetree, AlterTableStmt) &&
@@ -681,6 +795,13 @@ lake_sync_process_utility(PlannedStmt *pstmt, const char *queryString,
 
 	if (syncRel != NULL)
 		queue_pending_create(RangeVarGetRelid(syncRel, NoLock, false));
+
+	if (duckdbRel != NULL)
+		column_store_register(duckdbRel);
+
+	if ((IsA(parsetree, DropStmt) || IsA(parsetree, DropOwnedStmt)) &&
+		!RecoveryInProgress())
+		column_store_forget_dropped();
 
 	if (installSync && OidIsValid(get_extension_oid("pg_lake", true)) &&
 		!OidIsValid(get_extension_oid("pg_lake_sync", true)))

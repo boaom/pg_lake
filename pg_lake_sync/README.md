@@ -7,7 +7,7 @@ via logical decoding. Modeled on the vendor DuckDB-acceleration doc.
 M1: metadata, `create_sync`, apply worker, `sync_status`.
 M2: crash-safe slot advance (advance after apply commit), `pause_sync`, `resume_sync`,
 `reset_sync`, `force_sync`, `drop_sync`. Upgrade script 1.0 -> 1.1.
-Current version 1.16. Built and run on PostgreSQL 16.15 with pg_lake 3.8 (macOS, moto S3,
+Current version 1.17. Built and run on PostgreSQL 16.15 with pg_lake 3.8 (macOS, moto S3,
 pgduck_server) and on PostgreSQL 18.3 (Linux, S3); see `test/runtime_verify_*.sql`.
 
 ## Prerequisites
@@ -108,9 +108,11 @@ pgduck_server) and on PostgreSQL 18.3 (Linux, S3); see `test/runtime_verify_*.sq
    Iceberg table (relkind 'f') with full query pushdown. A plain `CREATE TABLE` stays heap.
    Limits that come from pg_lake_table, not this extension:
    - TEMP and UNLOGGED are rejected.
-   - `ALTER COLUMN ... TYPE` is not supported.
+   - `ALTER COLUMN ... TYPE` accepts only the Iceberg type promotions (int2 -> int4 -> int8,
+     float4 -> float8, numeric(P,S) -> numeric(P',S) with P' > P). Other changes are rejected.
    - Unbounded `numeric` (including CTAS expression columns) is stored as double precision.
-   - A correlated-subquery UPDATE runs instead of raising `require full query pushdown`.
+   - Before 1.17 a correlated-subquery UPDATE ran instead of raising `require full query
+     pushdown`. See 19.
    - `char(n)` values are stored blank-padded, and DuckDB treats them as plain VARCHAR.
      Pushed-down `WHERE c = 'xy'` matches no rows, and `c::text` keeps the padding.
      Compare with `rtrim(c)` instead. The filter is pushed into the Parquet scan even with
@@ -165,6 +167,37 @@ pgduck_server) and on PostgreSQL 18.3 (Linux, S3); see `test/runtime_verify_*.sq
      (`pg_current_wal_flush_lsn()`). With `synchronous_commit = off`, a change committed a
      moment ago is picked up once the walwriter flushes it. `force_sync` (`apply_changes_ex`)
      flushes the WAL first, so it sees every change committed before the call.
+19. (1.17) UPDATE and DELETE on a column-store table require full query pushdown, as in the
+   DuckDB doc (Q3).
+   - Every table created with `CREATE TABLE ... USING duckdb` or `USING duckdb AS SELECT` is
+     listed in `lake_sync.column_store_tables`, which PUBLIC can read.
+   - The planner hook rejects an UPDATE or DELETE on a listed table when part of it cannot run
+     in DuckDB. That covers a heap table (for example in a correlated subquery or an
+     `IN (SELECT ...)`), a function or operator DuckDB does not have (such as a PL/pgSQL
+     function), and a data-modifying statement in WITH:
+
+         UPDATE sales_cs SET v = (SELECT h.v FROM sales_heap h WHERE h.id = sales_cs.id);
+         ERROR:  UPDATE and DELETE on column-store table "sales_cs" require full query pushdown
+
+     The DETAIL names the objects that cannot be pushed down, and the HINT suggests a separate
+     statement, lake tables only, or a heap target.
+   - These are allowed: parameters, constants, `now()`, and other pg_lake tables in `FROM`.
+   - These are not checked: `USING iceberg` tables, heap tables and sync mirrors. The check does
+     not depend on `lake_sync.auto_routing_enabled`.
+   - Some tables are not listed and keep pg_lake's behaviour: tables created before
+     `ALTER EXTENSION pg_lake_sync UPDATE TO '1.17'`, and tables created by the 1.17 library
+     on an older schema.
+   - The upgrade also fixes DROP TABLE for roles that are not superusers. Since 1.9 it failed in
+     every database with pg_lake_sync, with `permission denied for table pending_creates`.
+     `lake_sync.on_sql_drop()` is now SECURITY DEFINER.
+   - To create `USING duckdb` tables, a role that is not a superuser needs
+     `USAGE ON FOREIGN SERVER pg_lake_iceberg` and membership in `lake_write`. Without them
+     pg_lake reports `permission denied to write to URL`.
+   - On Linux the library now also links pg_lake_table, for `CollectNotShippableObjects`.
+
+   See `test/runtime_verify_using_duckdb.sql` (sections 9 and 10) and
+   `test/runtime_verify_column_store_upgrade.sql` (1.16 -> 1.17, run it in an empty scratch
+   database).
 
 ## M2 API
     SELECT lake_sync.pause_sync('public.orders');

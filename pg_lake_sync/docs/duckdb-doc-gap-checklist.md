@@ -41,12 +41,12 @@
   - 验证：`test/doc_g2_g3.sql`、`test/doc_alignment.sql`、`test/force_sync_page_boundary.sql`、`test/rebuild_sync_multi.sql` 里 `force_sync` 都返回 `t`。
   - 未验证：`force_sync` 是函数，没有单独的存储过程（CALL）版本，所以原清单里“CALL 是否兼容”这一项没有单独测。
 
-- [ ] **G4 列存表 `USING duckdb`**（1.15 已实现主体；还有 4 处差异在 pg_lake_table 内，见下，所以总项不勾）
+- [ ] **G4 列存表 `USING duckdb`**（1.15 实现主体，1.17 补上 Q3 的整条下推检查。还有 2 处差异在 pg_lake_table 内（差异 2、4），镜像存储也仍是 Iceberg，所以总项不勾）
   - 实现（`src/ddl_hook.c`，没有改 pg_lake）：pg_lake_sync 最后加载，它的 ProcessUtility 钩子先于 pg_lake_table 的钩子执行。钩子把 `CREATE TABLE ... USING duckdb` 和 `CREATE TABLE ... USING duckdb AS SELECT` 的访问方法改写成 `iceberg`，表因此成为 pg_lake iceberg 表（`relkind = 'f'`），查询走 DuckDB 整查询下推。只在 pg_lake_table 已安装、且不在恢复模式时改写；普通 `CREATE TABLE` 不受影响。TEMP、UNLOGGED 由 pg_lake_table 拒绝。
-  - 剩余差异（都由 pg_lake_table 实现，本仓库没有改）：
-    1. `ALTER COLUMN ... TYPE` 被拒绝：`ALTER TABLE ALTER COLUMN ... SET DATA TYPE command not supported for pg_lake_iceberg tables`。
+  - 差异（1 经复核不是缺口，3 在 1.17 已对齐，2、4 由 pg_lake_table 实现，本仓库没有改）：
+    1. （复核，2026-12-17）`ALTER COLUMN ... TYPE` 只拒绝非提升的改法。Iceberg 的类型提升可以执行：numeric(8,2)→(10,2)、int→bigint 都成功；收窄到 numeric(9,2) 会报 `not supported`（第 5 段）。
     2. 不带精度的 `numeric` 被转成 double precision，并打 NOTICE。CTAS 里 `n * 2` 这样的表达式列也算在内。文档 CTAS 例子的合计因此显示为 `229.99999999999997`，文档里是 `200.000`。
-    3. T18 的相关子查询 UPDATE 正常执行。文档 Q3 说它应该报 `require full query pushdown`。
+    3. （1.17 已对齐）T18 的相关子查询 UPDATE 原来能正常执行，文档 Q3 说它应该报 `require full query pushdown`。现在 1.17 起建的列存表会报这个错，见 G4.7；1.17 之前建的表没有登记，行为不变。
     4. `char(n)` 值带尾部空格存储（`octet_length = 3`），DuckDB 把 bpchar 当普通 VARCHAR。下推后 `WHERE c = 'xy'` 匹配 0 行（heap 是 1 行），`c::text` 结果是 `[xy ]`（PostgreSQL 是 `[xy]`）。`enable_full_query_pushdown = off` 时过滤仍下推到 Parquet 扫描，结果同样是 0 行。`rtrim(c) = 'xy'` 结果正确。同步表不受影响，见 C21。`test/runtime_verify_using_duckdb.sql` 第 2b 段用 `rtrim(c)` 比较，并打印这两处差异（`known_gap_char_*`）。
   - 下面 2026-12-16 的排查结论是实现之前的记录：
   - 排查结论（2026-12-16，只读）：**当前版本没有 `duckdb` 表访问方法，不是部署问题。** 下面 11 个子项在当前版本里都无法按文档的写法测，所以都没打勾。
@@ -66,12 +66,20 @@
     - [x] G4.4 `CREATE TABLE ... (LIKE ...) USING duckdb`
     - [x] G4.5 INSERT（单行、多行、`INSERT ... SELECT`）与 `COPY ... FROM`
     - [x] G4.6 UPDATE / DELETE
-    - [ ] G4.7 UPDATE / DELETE 不能整条下推时报 `require full query pushdown`（相关子查询、不可下推函数、`WITH ... UPDATE`）。未对齐：T18 的相关子查询 UPDATE 能执行成功，不报错（剩余差异 3）
-    - [ ] G4.8 DDL：RENAME COLUMN / ADD COLUMN / ADD COLUMN DEFAULT / ALTER COLUMN TYPE。前三种和 DROP COLUMN 通过（第 5 段）；ALTER COLUMN TYPE 被 pg_lake_table 拒绝（剩余差异 1）
+    - [x] G4.7 UPDATE / DELETE 不能整条下推时报 `require full query pushdown`（相关子查询、不可下推函数、`WITH ... UPDATE`）。1.17 实现（`src/router.c` 的 `column_store_require_pushdown`，登记表 `lake_sync.column_store_tables`）。会报错的情况：heap 相关子查询、`DELETE ... IN (heap 子查询)`、PL/pgSQL 函数、带数据修改 CTE 的语句、`WITH` 里的 UPDATE/DELETE。不报错的情况：参数、常量、`now()`、`UPDATE ... FROM` 另一张 lake 表；iceberg 表和 heap 表不受影响（第 9 段）。
+    - [x] G4.8 DDL：RENAME COLUMN / ADD COLUMN / ADD COLUMN DEFAULT / ALTER COLUMN TYPE。前三种和 DROP COLUMN 通过（第 5 段）；ALTER COLUMN TYPE 只支持类型提升（差异 1），numeric(8,2)→(10,2)、int→bigint 通过
     - [x] G4.9 `TRUNCATE` + `INSERT ... SELECT` 全量刷新
     - [x] G4.10 `pg_class` 中 `relkind = 'f'`、`amname` 为空
     - [x] G4.11 EXPLAIN 第一行为 `Custom Scan (Query Pushdown)`、`Engine: DuckDB`
   - 验证（本地 PG 16.15 + pg_lake 3.8）：`test/runtime_verify_using_duckdb.sql` 在新库（`CREATE EXTENSION pg_lake CASCADE`）上运行，exit 0，所有 ok 列为 t。覆盖：建表后 `relkind = 'f'`，普通建表仍是 heap；文档列出的数据类型往返；INSERT / UPDATE / DELETE；CTAS；LIKE；ADD COLUMN DEFAULT、RENAME COLUMN、DROP COLUMN；ALTER COLUMN TYPE 被拒；`COPY FROM STDIN`；EXPLAIN 为 `Custom Scan (Query Pushdown)`；TEMP、UNLOGGED 被拒。`doc_feature_check.sql` 的 T16、T17 在新库上不再报 `access method "duckdb" does not exist`。
+  - 1.17 验证（本地 PG 16.15 + pg_lake 3.8，2026-12-17）：
+    - `test/runtime_verify_using_duckdb.sql` 在新库上 exit 0，第 1~10 段的 ok 列都是 t。5 条 Q3 语句都报 `require full query pushdown`；DROP 后登记行被删除；非超级用户 DROP TABLE 成功。
+    - `test/runtime_verify_column_store_upgrade.sql`（1.16 → 1.17）PASS：
+      - 1.16 schema 加 1.17 库时，USING duckdb 建表和删表正常，不登记；非超级用户 DROP TABLE 在 1.16 上报 `permission denied for table pending_creates`，升级后成功。
+      - 升级前建的列存表行为不变，升级后新建的会登记并检查。
+      - 同步表跨升级继续同步，heap = 镜像。
+    - 其余运行时脚本对 1.17 库回归通过：column_mapping、nopk_replica_full、routing_*、typmod_incremental、slot_pool、gencols_upgrade、pool_upgrade（1.14 起步）、drop_owned、drop_extension、create_extension_cascade、concurrent_create_sync、slot_busy_drop。
+    - 未验证：Linux 构建（多链接 pg_lake_table）和远端 PG 18.3。
   - 未对齐：镜像表仍是 iceberg 外表，`mirror_storage = 'duckdb'` 只写进 `mirror_storage_type` 这一列（见 C5）。
 
 ---
@@ -358,4 +366,4 @@
 - 远端日志里有大量 `pg_lake_iceberg: object store catalog export failed: ... object_store_catalog_location_prefix is not set`（约 4437 条），和同步功能无关，但会让日志变大。
 - `demo` 的复制槽 `lake_sync_26647` 曾显示 `active = f`。2026-12-17 远端重启并升级到 1.16 后为 `active = t`，`active_pid` 是同步 worker（`backend_type = pg base extension worker`，`application_name = pg_lake_sync worker`）。worker 每轮读完槽就释放，所以两轮之间看到 `f` 是正常的。2026-12-17 经批准执行 `reset_sync('demo')`：`demo` 迁到共享槽 `sync_pool_slot_16452_0` / `sync_pool_pub_16452_0`（`pubgencols = s`），旧槽 `lake_sync_26647` 和旧发布已删除，`slot_pool` 有一行，`change_spool` 为空；之后 ACTIVE，`force_sync` 返回 true，100000/100000，双向 `EXCEPT ALL` 0/0，服务器日志无新的 ERROR 或崩溃。
 - 段首页长页头（`page offset 40`）分支还没有真正跑到。
-- 1.13–1.16 的改动在分支 `pg_lake_sync-1.16-duckdb-doc-alignment`（提交 77cf8ee），已推送到 GitHub，PR 还没建。C26、C27 的修复和补测脚本放在同一分支的后续提交里。
+- 1.13–1.16 的改动在分支 `pg_lake_sync-1.16-duckdb-doc-alignment`（提交 77cf8ee），C26、C27 的修复和补测脚本在 c7f71a3，都已推送到 GitHub，PR 是 https://github.com/boaom/pg_lake/pull/1。

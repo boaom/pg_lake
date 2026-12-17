@@ -24,6 +24,10 @@
  * differ from the mirror's; the swap then renumbers the query's columns by
  * name (heap_to_mirror_attmap). Whole-row references, column aliases and
  * explicit JOINs on such a table stay on the heap.
+ *
+ * 1.17: the same planner hook makes UPDATE and DELETE on column-store tables
+ * (CREATE TABLE ... USING duckdb, listed in lake_sync.column_store_tables)
+ * require full query pushdown; see column_store_require_pushdown.
  */
 #include "postgres.h"
 #include "fmgr.h"
@@ -43,6 +47,7 @@
 #include "access/table.h"
 #include "rewrite/rewriteManip.h"
 #include "catalog/pg_am.h"
+#include "catalog/pg_class.h"
 #include "catalog/pg_index.h"
 #include "catalog/pg_operator.h"
 #include "catalog/pg_type.h"
@@ -60,11 +65,13 @@
 #include "utils/builtins.h"
 #include "utils/guc.h"
 #include "utils/hsearch.h"
+#include "utils/inval.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/timestamp.h"
 
 #include "pg_lake/util/rel_utils.h"
+#include "pg_lake/fdw/shippable.h"
 
 static bool AutoRoutingEnabled = false;
 static bool RoutingDebug = false;
@@ -1057,6 +1064,194 @@ route_query_tree(Query *parse)
 	route_one_query(parse);
 }
 
+/* ---- column-store UPDATE/DELETE: full query pushdown (1.17) ------------ */
+
+/*
+ * DuckDB 加速功能.md (列存表, UPDATE / DELETE 的限制; Q3): UPDATE and DELETE on a
+ * column-store table must be pushdownable to DuckDB as a whole. pg_lake itself
+ * would run such a statement as a Foreign Scan plus local plan nodes, so the
+ * planner hook raises "require full query pushdown" instead when the statement
+ *   - reads a table that is not a pg_lake table (e.g. a correlated subquery on
+ *     a heap table) or a table on another query engine,
+ *   - calls a function or operator pg_lake cannot push down (PL/pgSQL ...), or
+ *   - has a data-modifying WITH, or is one (WITH x AS (UPDATE ...) ...).
+ * pg_lake's own list of objects it cannot push down (CollectNotShippableObjects,
+ * the "Not Vectorized Constructs" of EXPLAIN VERBOSE) decides the first two;
+ * its SQL syntax entries are ignored, since a plain DELETE already reports an
+ * empty target list. Parameters ($1, PL/pgSQL variables) and now() push down.
+ *
+ * Only tables listed in lake_sync.column_store_tables are checked: plain
+ * USING iceberg tables, sync mirrors (written by apply) and column-store tables
+ * created before 1.17 keep pg_lake's behaviour.
+ */
+#define COLUMN_STORE_PUSHDOWN_HINT \
+	"Run the part that cannot be pushed down in a separate statement, make every table " \
+	"the statement reads a pg_lake table, or write to a heap table instead."
+
+typedef struct ColumnStoreCacheEntry
+{
+	Oid			relid;			/* hash key */
+	bool		isColumnStore;
+} ColumnStoreCacheEntry;
+
+/* relid -> listed in lake_sync.column_store_tables; reset by relcache invalidation */
+static HTAB *ColumnStoreCache = NULL;
+
+extern Oid	lake_sync_column_store_registry(void);
+
+static void
+column_store_cache_invalidate(Datum arg, Oid relid)
+{
+	if (ColumnStoreCache == NULL)
+		return;
+	if (OidIsValid(relid))
+		(void) hash_search(ColumnStoreCache, &relid, HASH_REMOVE, NULL);
+	else
+	{
+		hash_destroy(ColumnStoreCache);
+		ColumnStoreCache = NULL;
+	}
+}
+
+/* is relid a column-store table (CREATE TABLE ... USING duckdb, 1.17 or later)? */
+static bool
+is_column_store_table(Oid relid)
+{
+	ColumnStoreCacheEntry *e;
+	volatile bool result = false;
+	bool		savedInRouter = InRouter;
+
+	if (get_rel_relkind(relid) != RELKIND_FOREIGN_TABLE ||
+		!IsAnyLakeForeignTableById(relid))
+		return false;
+	if (ColumnStoreCache != NULL &&
+		(e = hash_search(ColumnStoreCache, &relid, HASH_FIND, NULL)) != NULL)
+		return e->isColumnStore;
+
+	if (OidIsValid(lake_sync_column_store_registry()))
+	{
+		/* SPI inside the planner: guarded by InRouter, read-only */
+		InRouter = true;
+		PG_TRY();
+		{
+			Oid			types[1] = {OIDOID};
+			Datum		values[1];
+
+			values[0] = ObjectIdGetDatum(relid);
+			if (SPI_connect() != SPI_OK_CONNECT)
+				elog(ERROR, "lake_sync: SPI_connect failed");
+			if (SPI_execute_with_args("SELECT 1 FROM lake_sync.column_store_tables WHERE relid = $1",
+									  1, types, values, NULL, true, 1) == SPI_OK_SELECT &&
+				SPI_processed > 0)
+				result = true;
+			SPI_finish();
+		}
+		PG_FINALLY();
+		{
+			InRouter = savedInRouter;
+		}
+		PG_END_TRY();
+	}
+
+	if (ColumnStoreCache == NULL)
+	{
+		HASHCTL		ctl;
+
+		memset(&ctl, 0, sizeof(ctl));
+		ctl.keysize = sizeof(Oid);
+		ctl.entrysize = sizeof(ColumnStoreCacheEntry);
+		ctl.hcxt = TopMemoryContext;
+		ColumnStoreCache = hash_create("lake_sync column-store tables", 64, &ctl,
+									   HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+	}
+	e = hash_search(ColumnStoreCache, &relid, HASH_ENTER, NULL);
+	e->isColumnStore = result;
+	return result;
+}
+
+static void
+column_store_require_pushdown(Query *parse)
+{
+	ListCell   *lc;
+	RangeTblEntry *rte;
+	StringInfoData why;
+	HTAB	   *objs;
+
+	/* WITH x AS (UPDATE / DELETE on a column-store table) ...: nested DML */
+	foreach(lc, parse->cteList)
+	{
+		CommonTableExpr *cte = (CommonTableExpr *) lfirst(lc);
+		Query	   *cq = (Query *) cte->ctequery;
+
+		if (cq != NULL && IsA(cq, Query) &&
+			(cq->commandType == CMD_UPDATE || cq->commandType == CMD_DELETE) &&
+			cq->resultRelation > 0)
+		{
+			RangeTblEntry *crte = rt_fetch(cq->resultRelation, cq->rtable);
+
+			if (crte->rtekind == RTE_RELATION && is_column_store_table(crte->relid))
+				ereport(ERROR,
+						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						 errmsg("UPDATE and DELETE on column-store table \"%s\" require full query pushdown",
+								get_rel_name(crte->relid)),
+						 errdetail("The %s is a data-modifying statement in WITH.",
+								   cq->commandType == CMD_UPDATE ? "UPDATE" : "DELETE"),
+						 errhint(COLUMN_STORE_PUSHDOWN_HINT)));
+		}
+	}
+
+	if ((parse->commandType != CMD_UPDATE && parse->commandType != CMD_DELETE) ||
+		parse->resultRelation <= 0)
+		return;
+	rte = rt_fetch(parse->resultRelation, parse->rtable);
+	if (rte->rtekind != RTE_RELATION || !is_column_store_table(rte->relid))
+		return;
+
+	initStringInfo(&why);
+	if (parse->hasModifyingCTE)
+		appendStringInfoString(&why, "a data-modifying statement in WITH");
+	objs = CollectNotShippableObjects((Node *) parse);
+	if (objs != NULL)
+	{
+		HASH_SEQ_STATUS status;
+		NotShippableObject *o;
+
+		hash_seq_init(&status, objs);
+		while ((o = hash_seq_search(&status)) != NULL)
+		{
+			const char *desc;
+
+			switch (o->reason)
+			{
+				case NOT_SHIPPABLE_TABLE:
+				case NOT_SHIPPABLE_MIXED_QUERY_ENGINES:
+				case NOT_SHIPPABLE_MIXED_QUERY_ENGINE_USERS:
+				case NOT_SHIPPABLE_FUNCTION:
+				case NOT_SHIPPABLE_OPERATOR:
+					break;
+				default:
+					continue;
+			}
+			desc = GetNotShippableDescription(o->reason, o->classId, o->objectId);
+			if (desc == NULL)
+				continue;
+			if (why.len > 0)
+				appendStringInfoString(&why, ", ");
+			appendStringInfoString(&why, desc);
+		}
+		hash_destroy(objs);
+	}
+	if (why.len > 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("UPDATE and DELETE on column-store table \"%s\" require full query pushdown",
+						get_rel_name(rte->relid)),
+				 errdetail("The %s cannot be pushed down to DuckDB as a whole: %s.",
+						   parse->commandType == CMD_UPDATE ? "UPDATE" : "DELETE", why.data),
+				 errhint(COLUMN_STORE_PUSHDOWN_HINT)));
+	pfree(why.data);
+}
+
 static PlannedStmt *
 lake_sync_planner(Query *parse, const char *query_string,
 				  int cursorOptions, ParamListInfo boundParams
@@ -1065,6 +1260,12 @@ lake_sync_planner(Query *parse, const char *query_string,
 #endif
 )
 {
+	/* UPDATE / DELETE on a column-store table must push down as a whole (1.17) */
+	if (!InRouter && !IsBinaryUpgrade && IsNormalProcessingMode() &&
+		(parse->commandType == CMD_UPDATE || parse->commandType == CMD_DELETE ||
+		 parse->cteList != NIL))
+		column_store_require_pushdown(parse);
+
 	if (AutoRoutingEnabled && !InRouter && !IsBinaryUpgrade && IsNormalProcessingMode())
 	{
 		/* remember writes so later SELECTs in this transaction read their own data */
@@ -1133,4 +1334,5 @@ lake_sync_router_init(void)
 	PrevPlannerHook = planner_hook;
 	planner_hook = lake_sync_planner;
 	RegisterXactCallback(router_xact_callback, NULL);
+	CacheRegisterRelcacheCallback(column_store_cache_invalidate, (Datum) 0);
 }
