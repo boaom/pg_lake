@@ -101,7 +101,12 @@
     - 1.18 新库上全部 exit 0，报错都在预期内：16 个运行时回归脚本；doc_alignment、doc_feature_check、doc_g2_g3、force_sync_async_commit、force_sync_page_boundary、rebuild_sync_multi、task_result_cleanup、ddl_add_column_default；runtime_verify_b_items、b6_b7_default_lag、b9_b5、b9_small_batch、n7、n7_boundary。
     - `lake_sync.batch_size = 100`（本地临时设置，测完 RESET 并 reload，auto.conf 已复原）：b9_small_batch 两次 `force_sync(max_rounds=1)` 都报 `force_sync stopped after 1 rounds`（镜像分别 3333/5000 和 5000/5000），不再返回 `t`；n7 没有新的报错。
     - 容量测试见 G1。
-    - 远端 PG 18.3：1.18 尚未安装，安装后补记。
+    - 远端 PG 18.3（2026-12-17，经批准安装 1.18 并重启）：
+      - Linux 构建 exit 0，没有编译警告，库链接 pg_lake_engine 和 pg_lake_table。1.17 的 .so 和 control 备份为 `.bak.20261217152754`。
+      - `pglake_test` 从 1.17 升级到 1.18，新增 3 个函数和 2 个 GUC（USERSET、默认 on）都在。`demo` 为 ACTIVE，`force_sync` 返回 t，heap 和镜像都是 100000 行，双向 `EXCEPT ALL` 为 0/0，spool 为 0，启动日志没有 ERROR/FATAL/PANIC。
+      - 25 个测试文件在临时库里全部通过：17 个运行时脚本（含 using_duckdb、column_store_118、column_store_upgrade、gencols_upgrade、pool_upgrade），以及 doc_alignment、doc_feature_check、doc_g2_g3、force_sync_async_commit、force_sync_page_boundary、rebuild_sync_multi、task_result_cleanup、ddl_add_column_default。报错都在预期内。远端的 location 前缀只设在 `pglake_test` 的库级别，所以每个临时库要在库级别设置 `pg_lake_iceberg.default_location_prefix`，否则建 iceberg 表时报 `"location" option is required`。
+      - 运行期间没有 PANIC 或崩溃，postmaster 没有重启，临时库和测试角色都清理干净，只剩 `pglake_test` 的池槽。
+      - 未在远端跑：gucs、enable_duckdb_features、crash_window（要 ALTER SYSTEM、重启或故意让服务器崩溃）。
   - 未对齐：镜像表仍是 iceberg 外表，`mirror_storage = 'duckdb'` 只写进 `mirror_storage_type` 这一列（见 C5）。
 
 ---
