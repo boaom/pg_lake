@@ -16,6 +16,9 @@
  * hand-built portal failed (missing outer snapshot) or crashed (SIGSEGV after
  * the procedure's COMMIT). The worker only records the outcome in
  * lake_sync.task_results; the caller waits for it and re-raises its error.
+ * On success the message column carries the NOTICE / INFO / WARNING messages
+ * the procedure raised in the worker's session; the caller re-raises them, so
+ * e.g. reset_sync's "Sync reset completed ..." reaches the client.
  *
  * Requirement: local socket connections for the calling role must not need a
  * password (trust / peer), see pg_hba.conf.
@@ -64,6 +67,10 @@ StaticAssertDecl(sizeof(TaskPayload) <= BGW_EXTRALEN, "lake_sync task payload to
 
 static int64 TaskCounter = 0;
 
+/* encoding of forwarded notices: severity FIELD_SEP message RECORD_SEP ... */
+#define TASK_NOTICE_FIELD_SEP	'\x1f'
+#define TASK_NOTICE_RECORD_SEP	'\x1e'
+
 /* ---- worker side -------------------------------------------------------- */
 
 /* first entry of unix_socket_directories, or /tmp */
@@ -85,8 +92,28 @@ first_socket_dir(void)
  * Run sql as a regular client session of this database. Throws on failure.
  * Must be called outside a transaction.
  */
+/*
+ * libpq notice receiver of the task session: keep NOTICE / INFO / WARNING
+ * messages so the caller can re-raise them. arg is a StringInfo allocated in
+ * TopMemoryContext, so appending is safe outside a transaction.
+ */
 static void
-run_via_libpq(const TaskPayload *p, const char *sql)
+collect_notice(void *arg, const PGresult *res)
+{
+	StringInfo	buf = (StringInfo) arg;
+	const char *sev = PQresultErrorField(res, PG_DIAG_SEVERITY_NONLOCALIZED);
+	const char *msg = PQresultErrorField(res, PG_DIAG_MESSAGE_PRIMARY);
+
+	if (buf == NULL || sev == NULL || msg == NULL)
+		return;
+	if (strcmp(sev, "NOTICE") != 0 && strcmp(sev, "INFO") != 0 &&
+		strcmp(sev, "WARNING") != 0)
+		return;
+	appendStringInfo(buf, "%s%c%s%c", sev, TASK_NOTICE_FIELD_SEP, msg, TASK_NOTICE_RECORD_SEP);
+}
+
+static void
+run_via_libpq(const TaskPayload *p, const char *sql, StringInfo notices)
 {
 	char	   *dbname;
 	char	   *username;
@@ -130,6 +157,7 @@ run_via_libpq(const TaskPayload *p, const char *sql)
 		elog(ERROR, "lake_sync: could not connect back to database \"%s\": %s", dbname, m);
 	}
 
+	PQsetNoticeReceiver(conn, collect_notice, notices);
 	res = PQexec(conn, sql);
 	if (PQresultStatus(res) != PGRES_COMMAND_OK && PQresultStatus(res) != PGRES_TUPLES_OK)
 	{
@@ -154,6 +182,7 @@ lake_sync_task_main(Datum main_arg)
 	Oid			types[3] = {INT8OID, BOOLOID, TEXTOID};
 	Datum		values[3];
 	char		nulls[3] = {' ', ' ', ' '};
+	StringInfo	notices;
 
 	pqsignal(SIGTERM, die);
 	BackgroundWorkerUnblockSignals();
@@ -161,6 +190,12 @@ lake_sync_task_main(Datum main_arg)
 	memcpy(&p, MyBgworkerEntry->bgw_extra, sizeof(p));
 	BackgroundWorkerInitializeConnectionByOid(p.dboid, p.userid, 0);
 	ctx = CurrentMemoryContext;
+	{
+		MemoryContext old = MemoryContextSwitchTo(TopMemoryContext);
+
+		notices = makeStringInfo();
+		MemoryContextSwitchTo(old);
+	}
 
 	PG_TRY();
 	{
@@ -179,7 +214,7 @@ lake_sync_task_main(Datum main_arg)
 			elog(ERROR, "lake_sync: unknown task \"%s\"", p.op);
 
 		pgstat_report_activity(STATE_RUNNING, sql.data);
-		run_via_libpq(&p, sql.data);
+		run_via_libpq(&p, sql.data, notices);
 		pgstat_report_activity(STATE_IDLE, NULL);
 	}
 	PG_CATCH();
@@ -202,6 +237,8 @@ lake_sync_task_main(Datum main_arg)
 	values[1] = BoolGetDatum(ok);
 	if (msg != NULL)
 		values[2] = CStringGetTextDatum(msg);
+	else if (ok && notices->len > 0)
+		values[2] = CStringGetTextDatum(notices->data);	/* re-raised by the caller */
 	else
 	{
 		values[2] = (Datum) 0;
@@ -235,6 +272,35 @@ lake_sync_task_main(Datum main_arg)
 
 /* ---- caller side -------------------------------------------------------- */
 
+/* re-raise the notices a successful task collected in the worker's session */
+static void
+replay_task_notices(char *s)
+{
+	char	   *rec = s;
+
+	while (rec != NULL && *rec != '\0')
+	{
+		char	   *end = strchr(rec, TASK_NOTICE_RECORD_SEP);
+		char	   *sep;
+		int			level = NOTICE;
+
+		if (end != NULL)
+			*end = '\0';
+		sep = strchr(rec, TASK_NOTICE_FIELD_SEP);
+		if (sep != NULL)
+		{
+			*sep = '\0';
+			if (strcmp(rec, "WARNING") == 0)
+				level = WARNING;
+			else if (strcmp(rec, "INFO") == 0)
+				level = INFO;
+			rec = sep + 1;
+		}
+		ereport(level, (errmsg_internal("%s", rec)));
+		rec = (end != NULL) ? end + 1 : NULL;
+	}
+}
+
 /* read (and consume) the worker's outcome; must run inside a transaction */
 static bool
 read_task_result(int64 taskId, char **errmsg)
@@ -244,6 +310,7 @@ read_task_result(int64 taskId, char **errmsg)
 	Datum		values[1];
 	bool		ok = false;
 	int			rc;
+	char	   *notices = NULL;
 
 	if (SPI_connect() != SPI_OK_CONNECT)
 	{
@@ -269,19 +336,21 @@ read_task_result(int64 taskId, char **errmsg)
 		SPI_processed == 1)
 	{
 		bool		isnull;
+		char	   *m;
 
 		ok = DatumGetBool(SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull));
+		m = SPI_getvalue(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 2);
 		if (!ok)
-		{
-			char	   *m = SPI_getvalue(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 2);
-
 			*errmsg = MemoryContextStrdup(callerCtx, m ? m : "lake_sync task failed");
-		}
+		else if (m != NULL)
+			notices = MemoryContextStrdup(callerCtx, m);
 	}
 	else
 		*errmsg = MemoryContextStrdup(callerCtx,
 									  "lake_sync task finished without a result (worker crashed?)");
 	SPI_finish();
+	if (notices != NULL)
+		replay_task_notices(notices);
 	return ok;
 }
 

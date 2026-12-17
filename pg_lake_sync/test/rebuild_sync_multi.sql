@@ -35,11 +35,12 @@ SELECT lake_sync.force_sync('public.rb_t2'::regclass);
 
 \echo '== 2. 一条 SELECT 重建所有 duckdb 镜像表 =='
 SELECT heap_table, mirror_type, rows_imported, status FROM lake_sync.rebuild_sync_tables('duckdb') ORDER BY heap_table;
-SELECT count(*) FILTER (WHERE status = 'rebuilt') AS n_ok, count(*) AS n_all
+-- 1.14 起 rebuild_sync_tables 是异步的：立即返回 'ok: invalidated, ...'，由 worker 重建
+SELECT count(*) FILTER (WHERE status LIKE 'ok: invalidated%') AS n_ok, count(*) AS n_all
   FROM lake_sync.rebuild_sync_tables('duckdb') WHERE heap_table IN ('rb_t1', 'rb_t2') \gset
 \echo rebuilt = :n_ok / :n_all
 SELECT format($q$DO $d$ BEGIN
-  ASSERT %s = 2, '两张表都应该是 rebuilt，实际 %s/%s';
+  ASSERT %s = 2, '两张表都应该已失效并排队重建，实际 %s/%s';
 END $d$;$q$, :n_ok, :n_ok, :n_all) AS assert_sql \gset
 :assert_sql
 
@@ -48,7 +49,10 @@ DO $$ DECLARE t text; m text; n bigint; h bigint; BEGIN
   FOREACH t IN ARRAY ARRAY['public.rb_t1', 'public.rb_t2'] LOOP
     n := -1;
     FOR i IN 1..60 LOOP
-      SELECT mirror_table_oid::regclass::text INTO m FROM lake_sync.sync_tables WHERE heap_table_oid = t::regclass;
+      -- 等 worker 做完排队的重建：ACTIVE 且队列里已没有这张表
+      SELECT mirror_table_oid::regclass::text INTO m FROM lake_sync.sync_tables
+       WHERE heap_table_oid = t::regclass AND sync_state = 'ACTIVE'
+         AND NOT EXISTS (SELECT 1 FROM lake_sync.pending_resets p WHERE p.heap_table_oid = t::regclass);
       IF m IS NOT NULL THEN
         EXECUTE format('SELECT count(*) FROM %s', m) INTO n;
         EXECUTE format('SELECT count(*) FROM %s', t) INTO h;

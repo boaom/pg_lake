@@ -8,7 +8,11 @@ DATA = pg_lake_sync--1.0.sql pg_lake_sync--1.0--1.1.sql pg_lake_sync--1.1--1.2.s
        pg_lake_sync--1.8--1.9.sql \
        pg_lake_sync--1.9--1.10.sql \
        pg_lake_sync--1.10--1.11.sql \
-       pg_lake_sync--1.11--1.12.sql
+       pg_lake_sync--1.11--1.12.sql \
+       pg_lake_sync--1.12--1.13.sql \
+       pg_lake_sync--1.13--1.14.sql \
+       pg_lake_sync--1.14--1.15.sql \
+       pg_lake_sync--1.15--1.16.sql
 SOURCES := $(wildcard src/*.c)
 OBJS := $(patsubst %.c,%.o,$(sort $(SOURCES)))
 PGFILEDESC = "pg_lake_sync - heap to Iceberg mirror sync"
@@ -26,11 +30,20 @@ PG_CPPFLAGS = -Iinclude -I$(PG_LAKE_DIR)/pg_extension_base/include \
               -I$(PG_LAKE_DIR)/pg_lake_table/include \
               -I$(PG_LAKE_DIR)/pg_lake_iceberg/include \
               -I$(shell $(PG_CONFIG) --includedir)
-# libpq: the task worker connects back to its own database (src/task.c)
-# link pg_lake_engine by full path: GNU ld's -l:name is not supported by macOS ld
+# pg_lake_engine symbols (e.g. IsPgLakeIcebergForeignTableById)
+UNAME_S := $(shell uname -s)
+ifeq ($(UNAME_S),Darwin)
+# On macOS PGXS builds pg_lake_engine as a Mach-O bundle, which ld cannot link
+# against ("unsupported mach-o filetype"). Resolve its symbols at load time, as
+# the other pg_lake modules do; the control file preloads pg_lake_engine first.
+SHLIB_LINK += -undefined dynamic_lookup
+else
+# link pg_lake_engine by full path: GNU ld's -l:name is not portable
 SHLIB_LINK += $(shell $(PG_CONFIG) --pkglibdir)/pg_lake_engine$(DLSUFFIX) \
-              -Wl,-rpath,$(shell $(PG_CONFIG) --pkglibdir) \
-              -L$(shell $(PG_CONFIG) --libdir) -lpq \
+              -Wl,-rpath,$(shell $(PG_CONFIG) --pkglibdir)
+endif
+# libpq: the task worker connects back to its own database (src/task.c)
+SHLIB_LINK += -L$(shell $(PG_CONFIG) --libdir) -lpq \
               -Wl,-rpath,$(shell $(PG_CONFIG) --libdir)
 
 PG_CONFIG ?= pg_config

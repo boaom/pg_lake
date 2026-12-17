@@ -1,8 +1,11 @@
 # pg_lake_sync extension
 comment = 'Sync heap tables to pg_lake mirrors via logical decoding'
-default_version = '1.12'
+default_version = '1.16'
 module_pathname = '$libdir/pg_lake_sync'
 relocatable = false
 schema = lake_sync
 requires = 'pg_extension_base,pg_lake_table'
-#!shared_preload_libraries = '$libdir/pg_lake_sync'
+# pg_extension_base preloads these in order with RTLD_NOW, so the libraries whose
+# symbols pg_lake_sync uses (pg_lake_engine via pg_lake_table) must come first,
+# as in pg_lake_table.control. Duplicates are skipped by the preloader.
+#!shared_preload_libraries = '$libdir/pg_lake_engine,$libdir/pg_lake_iceberg,$libdir/pg_lake_table,$libdir/pg_lake_sync'
