@@ -31,7 +31,7 @@
     - N=100：create_sync 共 4.20 秒（每表 0.04 秒）；32000 条变更在最后一次写入后 19.28 秒追平；spool 最大 0，`sync_lag_seconds` 最大 10；heap = 镜像，共 18003 行；空闲时单行延迟约 1 秒。
     - N=500：create_sync 共 19.59 秒（每表 0.04 秒）；160000 条变更 96.26 秒追平；spool 最大 0，lag 最大 14；heap = 镜像，共 90003 行；空闲时单行延迟约 1 秒。
     - 两次吞吐都约 1660 条变更/秒，随总变更数线性增长，和表数无关。瓶颈是单个 worker 逐表写镜像，不是读槽；多个槽也还是由同一个 worker 串行 apply，所以不做多槽池。结论见勘误 E1。
-  - 崩溃窗口（2026-12-17）：`test/runtime_verify_crash_window.sql` 分两阶段运行。第 1 阶段持有池锁，不让 worker 推进槽，对池成员 `cw_a` 执行 `apply_changes`（只跑一轮，不推进槽）。这时 `consumed_lsn` 是 0/518AD7D0，大于槽的 0/518A5700，`cw_b` 有 100 条变更在 spool 里。然后 `kill -9` 自己的后端，服务器进入崩溃恢复。第 2 阶段先确认恢复确实发生（UNLOGGED 标记表为空），且 `consumed_lsn` 没有回退。worker 重读同一批后，两张表都是 0/0，spool 为空，槽推进到不低于崩溃前的 `consumed_lsn`，后续增量也是 0/0。本地 PG 16.15 PASS。远端没跑：这个测试会让整台服务器崩溃重启，需要批准。
+  - 崩溃窗口（2026-12-17）：`test/runtime_verify_crash_window.sql` 分两阶段运行。第 1 阶段持有池锁，不让 worker 推进槽，对池成员 `cw_a` 执行 `apply_changes`（只跑一轮，不推进槽）。这时 `consumed_lsn` 是 0/518AD7D0，大于槽的 0/518A5700，`cw_b` 有 100 条变更在 spool 里。然后 `kill -9` 自己的后端，服务器进入崩溃恢复。第 2 阶段先确认恢复确实发生（UNLOGGED 标记表为空），且 `consumed_lsn` 没有回退。worker 重读同一批后，两张表都是 0/0，spool 为空，槽推进到不低于崩溃前的 `consumed_lsn`，后续增量也是 0/0。本地 PG 16.15 PASS。远端 PG 18.3（1.18，经批准故意崩溃一次）也 PASS：第 1 阶段 `consumed_lsn` 0/4B7440F8 大于槽的 0/4B73C090，`cw_b` 有 100 条变更在 spool 里，psql 按预期断开（exit 2）；第 2 阶段确认发生了崩溃恢复，两张表 0/0，spool 为空，后续增量 0/0。服务器日志里有 signal 9、`all server processes terminated; reinitializing` 和 `redo done`，PANIC 为 0。
 
 - [x] **G2 `pg_catalog.sync_status` 视图**（已在 1.12 补上，提交 c6fb113）
   - 文档：监控 SQL、Q1、Q2、`pause_sync` / `resume_sync` 示例都用 `pg_catalog.sync_status`。
@@ -106,7 +106,12 @@
       - `pglake_test` 从 1.17 升级到 1.18，新增 3 个函数和 2 个 GUC（USERSET、默认 on）都在。`demo` 为 ACTIVE，`force_sync` 返回 t，heap 和镜像都是 100000 行，双向 `EXCEPT ALL` 为 0/0，spool 为 0，启动日志没有 ERROR/FATAL/PANIC。
       - 25 个测试文件在临时库里全部通过：17 个运行时脚本（含 using_duckdb、column_store_118、column_store_upgrade、gencols_upgrade、pool_upgrade），以及 doc_alignment、doc_feature_check、doc_g2_g3、force_sync_async_commit、force_sync_page_boundary、rebuild_sync_multi、task_result_cleanup、ddl_add_column_default。报错都在预期内。远端的 location 前缀只设在 `pglake_test` 的库级别，所以每个临时库要在库级别设置 `pg_lake_iceberg.default_location_prefix`，否则建 iceberg 表时报 `"location" option is required`。
       - 运行期间没有 PANIC 或崩溃，postmaster 没有重启，临时库和测试角色都清理干净，只剩 `pglake_test` 的池槽。
-      - 未在远端跑：gucs、enable_duckdb_features、crash_window（要 ALTER SYSTEM、重启或故意让服务器崩溃）。
+      - 经批准后补跑了 gucs、enable_duckdb_features 和 crash_window，三个都在临时库里 PASS。运行前备份了 `postgresql.auto.conf`。
+        - gucs：ok 列全部为 t。`pg_lake.enabled` 和 `pg_lake_engine.duckdb_replication` 关闭期间不 apply，打开后追平；这一步只做 reload，postmaster 没有重启。
+        - enable_duckdb_features：三个阶段都 PASS，两次重启都正常。临时库在库级别设置了 `session_preload_libraries = pg_lake_sync`，和 `pglake_test` 一致。RESET 并重启后，`enable_duckdb_features` 和 `enable_full_query_pushdown` 都是 on。
+        - crash_window：见上方 G1「崩溃窗口」一条。
+        - 全程 PANIC 为 0。新日志里的 FATAL 都是 57P01，是重启时停掉后台 worker 产生的。`object_store_catalog_location_prefix is not set` 这条 WARNING 在重启前的日志里已经有 2643 条，是服务器原有配置，和本次改动无关。
+        - 结束后 `postgresql.auto.conf` 和备份一致。`pglake_test` 的 `demo` 为 ACTIVE，100000/100000 行，双向 `EXCEPT ALL` 为 0/0，spool 为 0，临时库都已删除。
   - 未对齐：镜像表仍是 iceberg 外表，`mirror_storage = 'duckdb'` 只写进 `mirror_storage_type` 这一列（见 C5）。
 
 ---
@@ -201,7 +206,7 @@
   - C：`auto_routing = off`，走 heap
 - [x] **C11 `pg_lake_engine.enable_duckdb_features = off`** 时，路由到 mirror 的查询退回普通 `Foreign Scan`
   - 已补（1.15，`src/pg_lake_sync.c`）：pg_lake_sync 定义了这个 GUC，默认 on，context postmaster。设成 off 并重启后，`_PG_init` 把 `pg_lake_table.enable_full_query_pushdown` 强制设为 off。路由到镜像的同步表和 `USING duckdb` 表都退回 `Foreign Scan`，行数正确。改回 on 并重启后，两者都回到 `Custom Scan (Query Pushdown)`，`postgresql.auto.conf` 恢复原样。
-  - 验证：`test/runtime_verify_enable_duckdb_features.sql` 分三个阶段（`-v phase=setup|off|on`），阶段之间执行 `ALTER SYSTEM` 并重启。每个阶段都检查同步表和 `USING duckdb` 表的计划是否下推，并核对结果。2026-12-17 本地 PG 16.15 三个阶段都 PASS：off 时 `enable_full_query_pushdown` 被强制为 off，两张表都不下推，结果正确；`ALTER SYSTEM RESET` 并重启后恢复下推，`postgresql.auto.conf` 恢复原样。远端 PG 18 没跑：需要 `ALTER SYSTEM` 和两次重启，要先批准。下面两条是实现之前的记录。
+  - 验证：`test/runtime_verify_enable_duckdb_features.sql` 分三个阶段（`-v phase=setup|off|on`），阶段之间执行 `ALTER SYSTEM` 并重启。每个阶段都检查同步表和 `USING duckdb` 表的计划是否下推，并核对结果。2026-12-17 本地 PG 16.15 三个阶段都 PASS：off 时 `enable_full_query_pushdown` 被强制为 off，两张表都不下推，结果正确；`ALTER SYSTEM RESET` 并重启后恢复下推，`postgresql.auto.conf` 恢复原样。远端 PG 18.3（1.18，2026-12-17，经批准 `ALTER SYSTEM` 并重启两次）三个阶段也都 PASS，`postgresql.auto.conf` 恢复原样。下面两条是实现之前的记录。
   - **缺口（2026-12-16，不符合）：** 当前版本里没有这个 GUC。`SHOW` 报 `unrecognized configuration parameter`，SET 之后 `pg_settings` 里也查不到。`SET` 不报错，计划不变，仍是 `Custom Scan (Query Pushdown)`，所以这个开关目前没有任何效果。需要决定是补上这个 GUC，还是从文档里删掉。
   - 替代方案（2026-12-16，`pls_d1`，见 C14 实际效果）：文档描述的“退回普通 `Foreign Scan`”可以用现有的 `SET pg_lake_table.enable_full_query_pushdown = off` 得到。计划变为 `Foreign Scan`（`Relations: Aggregate on (<t>_duckdb_sync)`，`Engine: DuckDB`），结果与 heap 一致。文档可以改用这个 GUC；`enable_duckdb_features` 本身仍不存在，本项保持未勾选。
 - [x] **C12 `routing_debug` 日志链路**（`client_min_messages = DEBUG1`）：
@@ -340,7 +345,7 @@
     - 远端 `pglake_test` 1.15 → 1.16：旧单表发布 `lake_sync_pub_26647` 的 `pubgencols` 变为 `s`，`demo` 100000/100000，0/0，`force_sync` 返回 true。
     - 远端 PG 18.3，改名回退：有主键表 `rg_pk` 和无主键表 `rg_np` 都带 STORED 生成列。`pause_sync` 后写入 INSERT/UPDATE/DELETE，再 `RENAME COLUMN b TO c`，改名后继续写，然后 `resume_sync` 加 `force_sync`。回放的是改名前的 Relation 消息（带生成列），走改名回退的按位置匹配。两张表双向 `EXCEPT ALL` 都是 0/0，均为 ACTIVE，无崩溃（临时库）。
     - 回归脚本 `test/runtime_verify_gencols_upgrade.sql`（在没有装 pg_lake_sync 的临时库运行）：先装 1.15，在 PG 18 上确认 UPDATE 报错；升级到 1.16 后确认 `pubgencols` 由 `n` 变为 `s`，并检查升级前积压的变更和升级后的增量；删掉共享发布的选项后再 `create_sync`，确认选项补回；最后覆盖改名前变更的回放。本地 PG 16.15 跳过 PG 18 专属检查后 PASS；远端 PG 18.3 所有检查都执行，PASS。
-    - 整套回归：本地 PG 16.15 26 个脚本 exit 0；远端 PG 18.3 第 1 组 15 个脚本 exit 0（`gucs` 改服务器级设置，远端跳过）。
+    - 整套回归：本地 PG 16.15 26 个脚本 exit 0；远端 PG 18.3 第 1 组 15 个脚本 exit 0（`gucs` 改服务器级设置，远端跳过；1.18 上已补跑，见「1.18 验证」）。
   - 非属主 WARNING 分支（2026-12-17）：`runtime_verify_gencols_upgrade.sql` 第 5 段只在 PG 18 及以上运行。它用 NOLOGIN 角色 `gu_not_owner` 对别人的发布 `gu_other_pub` 调用 `publication_publish_gencols`。远端 PG 18.3 输出 `WARNING: lake_sync: cannot set publish_generated_columns on publication gu_other_pub: must be owner of publication gu_other_pub` 和 HINT，`pubgencols` 仍是 `n`，PASS。本地 PG 16 跳过这一段。升级本身走不到这个分支：`ALTER EXTENSION ... UPDATE` 需要超级用户，而超级用户不受发布属主的限制。只有非超级用户调用 `create_sync` / `pool_prepare`，或直接调用这个函数时，才会出现这个 WARNING。
 
 - [x] **C26 调用角色是 NOLOGIN 时 task worker 起不来**（补 `DROP OWNED` 测试时发现，已修复）
