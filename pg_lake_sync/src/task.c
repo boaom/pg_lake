@@ -16,16 +16,27 @@
  * hand-built portal failed (missing outer snapshot) or crashed (SIGSEGV after
  * the procedure's COMMIT). The worker only records the outcome in
  * lake_sync.task_results; the caller waits for it and re-raises its error.
+ * On success the message column carries the NOTICE / INFO / WARNING messages
+ * the procedure raised in the worker's session; the caller re-raises them, so
+ * e.g. reset_sync's "Sync reset completed ..." reaches the client.
  *
- * Requirement: local socket connections for the calling role must not need a
- * password (trust / peer), see pg_hba.conf.
+ * The task runs as the calling role (GetUserId()). A role that cannot log in
+ * (a NOLOGIN role the caller switched to with SET ROLE, e.g. the owner of the
+ * extension) cannot open the worker's connections, so the worker then logs in
+ * as the session user (or the authenticated user) and switches to the calling
+ * role with SET ROLE before the CALL.
+ *
+ * Requirement: local socket connections for the role the worker logs in as
+ * must not need a password (trust / peer), see pg_hba.conf.
  *
  * The worker only sees committed data, so a table created in the caller's own
  * still-open transaction is not visible to it.
  */
 #include "postgres.h"
 
+#include "access/htup_details.h"
 #include "access/xact.h"
+#include "catalog/pg_authid.h"
 #include "catalog/pg_type.h"
 #include "commands/dbcommands.h"
 #include "executor/spi.h"
@@ -41,6 +52,7 @@
 #include "utils/builtins.h"
 #include "utils/memutils.h"
 #include "utils/snapmgr.h"
+#include "utils/syscache.h"
 
 #include "libpq-fe.h"
 
@@ -53,7 +65,8 @@ extern bool lake_sync_run_task(const char *op, Oid heap, const char *arg,
 typedef struct TaskPayload
 {
 	Oid			dboid;
-	Oid			userid;
+	Oid			userid;			/* the task runs as this role */
+	Oid			loginid;		/* and logs in as this one (userid unless NOLOGIN) */
 	Oid			heap;
 	int64		taskId;
 	char		op[16];
@@ -63,6 +76,10 @@ typedef struct TaskPayload
 StaticAssertDecl(sizeof(TaskPayload) <= BGW_EXTRALEN, "lake_sync task payload too large");
 
 static int64 TaskCounter = 0;
+
+/* encoding of forwarded notices: severity FIELD_SEP message RECORD_SEP ... */
+#define TASK_NOTICE_FIELD_SEP	'\x1f'
+#define TASK_NOTICE_RECORD_SEP	'\x1e'
 
 /* ---- worker side -------------------------------------------------------- */
 
@@ -85,11 +102,32 @@ first_socket_dir(void)
  * Run sql as a regular client session of this database. Throws on failure.
  * Must be called outside a transaction.
  */
+/*
+ * libpq notice receiver of the task session: keep NOTICE / INFO / WARNING
+ * messages so the caller can re-raise them. arg is a StringInfo allocated in
+ * TopMemoryContext, so appending is safe outside a transaction.
+ */
 static void
-run_via_libpq(const TaskPayload *p, const char *sql)
+collect_notice(void *arg, const PGresult *res)
+{
+	StringInfo	buf = (StringInfo) arg;
+	const char *sev = PQresultErrorField(res, PG_DIAG_SEVERITY_NONLOCALIZED);
+	const char *msg = PQresultErrorField(res, PG_DIAG_MESSAGE_PRIMARY);
+
+	if (buf == NULL || sev == NULL || msg == NULL)
+		return;
+	if (strcmp(sev, "NOTICE") != 0 && strcmp(sev, "INFO") != 0 &&
+		strcmp(sev, "WARNING") != 0)
+		return;
+	appendStringInfo(buf, "%s%c%s%c", sev, TASK_NOTICE_FIELD_SEP, msg, TASK_NOTICE_RECORD_SEP);
+}
+
+static void
+run_via_libpq(const TaskPayload *p, const char *sql, StringInfo notices)
 {
 	char	   *dbname;
 	char	   *username;
+	char	   *setrole = NULL;
 	char	   *host;
 	char		port[16];
 	const char *keys[6];
@@ -106,7 +144,10 @@ run_via_libpq(const TaskPayload *p, const char *sql)
 		if (d == NULL)
 			elog(ERROR, "lake_sync: database %u does not exist", p->dboid);
 		dbname = pstrdup(d);
-		username = pstrdup(GetUserNameFromId(p->userid, false));
+		username = pstrdup(GetUserNameFromId(p->loginid, false));
+		if (p->loginid != p->userid)
+			setrole = psprintf("SET ROLE %s",
+							   quote_identifier(GetUserNameFromId(p->userid, false)));
 		host = first_socket_dir();
 		MemoryContextSwitchTo(old);
 	}
@@ -128,6 +169,28 @@ run_via_libpq(const TaskPayload *p, const char *sql)
 		if (conn)
 			PQfinish(conn);
 		elog(ERROR, "lake_sync: could not connect back to database \"%s\": %s", dbname, m);
+	}
+
+	PQsetNoticeReceiver(conn, collect_notice, notices);
+
+	/*
+	 * On its own, not in front of the CALL: a multi-statement query runs in one
+	 * implicit transaction block, where the procedure could not COMMIT.
+	 */
+	if (setrole != NULL)
+	{
+		res = PQexec(conn, setrole);
+		if (PQresultStatus(res) != PGRES_COMMAND_OK)
+		{
+			const char *primary = PQresultErrorField(res, PG_DIAG_MESSAGE_PRIMARY);
+			char	   *m = pstrdup(primary ? primary : PQerrorMessage(conn));
+
+			PQclear(res);
+			PQfinish(conn);
+			elog(ERROR, "lake_sync: the task session (user \"%s\") cannot switch to the calling role: %s",
+				 username, m);
+		}
+		PQclear(res);
 	}
 
 	res = PQexec(conn, sql);
@@ -154,13 +217,20 @@ lake_sync_task_main(Datum main_arg)
 	Oid			types[3] = {INT8OID, BOOLOID, TEXTOID};
 	Datum		values[3];
 	char		nulls[3] = {' ', ' ', ' '};
+	StringInfo	notices;
 
 	pqsignal(SIGTERM, die);
 	BackgroundWorkerUnblockSignals();
 
 	memcpy(&p, MyBgworkerEntry->bgw_extra, sizeof(p));
-	BackgroundWorkerInitializeConnectionByOid(p.dboid, p.userid, 0);
+	BackgroundWorkerInitializeConnectionByOid(p.dboid, p.loginid, 0);
 	ctx = CurrentMemoryContext;
+	{
+		MemoryContext old = MemoryContextSwitchTo(TopMemoryContext);
+
+		notices = makeStringInfo();
+		MemoryContextSwitchTo(old);
+	}
 
 	PG_TRY();
 	{
@@ -179,7 +249,7 @@ lake_sync_task_main(Datum main_arg)
 			elog(ERROR, "lake_sync: unknown task \"%s\"", p.op);
 
 		pgstat_report_activity(STATE_RUNNING, sql.data);
-		run_via_libpq(&p, sql.data);
+		run_via_libpq(&p, sql.data, notices);
 		pgstat_report_activity(STATE_IDLE, NULL);
 	}
 	PG_CATCH();
@@ -202,6 +272,8 @@ lake_sync_task_main(Datum main_arg)
 	values[1] = BoolGetDatum(ok);
 	if (msg != NULL)
 		values[2] = CStringGetTextDatum(msg);
+	else if (ok && notices->len > 0)
+		values[2] = CStringGetTextDatum(notices->data);	/* re-raised by the caller */
 	else
 	{
 		values[2] = (Datum) 0;
@@ -212,6 +284,18 @@ lake_sync_task_main(Datum main_arg)
 	StartTransactionCommand();
 	SPI_connect();
 	PushActiveSnapshot(GetTransactionSnapshot());
+	/*
+	 * Clean up here, in the worker's own session, so that the caller only has to
+	 * SELECT: a row with the same id (pid reuse) and results nobody collected.
+	 */
+	{
+		Oid			delTypes[1] = {INT8OID};
+		Datum		delValues[1];
+
+		delValues[0] = Int64GetDatum(p.taskId);
+		SPI_execute_with_args("DELETE FROM lake_sync.task_results WHERE task_id = $1 OR finished_at < now() - interval '5 minutes'",
+							  1, delTypes, delValues, NULL, false, 0);
+	}
 	SPI_execute_with_args("INSERT INTO lake_sync.task_results (task_id, ok, message) VALUES ($1, $2, $3)",
 						  3, types, values, nulls, false, 0);
 	PopActiveSnapshot();
@@ -223,6 +307,66 @@ lake_sync_task_main(Datum main_arg)
 
 /* ---- caller side -------------------------------------------------------- */
 
+static bool
+role_can_login(Oid roleid)
+{
+	HeapTuple	tup = SearchSysCache1(AUTHOID, ObjectIdGetDatum(roleid));
+	bool		canLogin = false;
+
+	if (HeapTupleIsValid(tup))
+	{
+		canLogin = ((Form_pg_authid) GETSTRUCT(tup))->rolcanlogin;
+		ReleaseSysCache(tup);
+	}
+	return canLogin;
+}
+
+/*
+ * The role the task worker logs in as: the calling role itself when it may log
+ * in, else the session user, else the authenticated user (who did log in). The
+ * worker switches to the calling role with SET ROLE afterwards, which the
+ * session user may do, since it switched to that role itself. Must be called
+ * inside a transaction (syscache).
+ */
+static Oid
+task_login_role(Oid userid)
+{
+	if (role_can_login(userid))
+		return userid;
+	if (role_can_login(GetSessionUserId()))
+		return GetSessionUserId();
+	return GetAuthenticatedUserId();
+}
+
+/* re-raise the notices a successful task collected in the worker's session */
+static void
+replay_task_notices(char *s)
+{
+	char	   *rec = s;
+
+	while (rec != NULL && *rec != '\0')
+	{
+		char	   *end = strchr(rec, TASK_NOTICE_RECORD_SEP);
+		char	   *sep;
+		int			level = NOTICE;
+
+		if (end != NULL)
+			*end = '\0';
+		sep = strchr(rec, TASK_NOTICE_FIELD_SEP);
+		if (sep != NULL)
+		{
+			*sep = '\0';
+			if (strcmp(rec, "WARNING") == 0)
+				level = WARNING;
+			else if (strcmp(rec, "INFO") == 0)
+				level = INFO;
+			rec = sep + 1;
+		}
+		ereport(level, (errmsg_internal("%s", rec)));
+		rec = (end != NULL) ? end + 1 : NULL;
+	}
+}
+
 /* read (and consume) the worker's outcome; must run inside a transaction */
 static bool
 read_task_result(int64 taskId, char **errmsg)
@@ -231,6 +375,8 @@ read_task_result(int64 taskId, char **errmsg)
 	Oid			types[1] = {INT8OID};
 	Datum		values[1];
 	bool		ok = false;
+	int			rc;
+	char	   *notices = NULL;
 
 	if (SPI_connect() != SPI_OK_CONNECT)
 	{
@@ -239,33 +385,38 @@ read_task_result(int64 taskId, char **errmsg)
 	}
 
 	/*
-	 * Drop results nobody collected. A failed task always leaves its row: the
-	 * caller deletes it below, then re-raises the error, which rolls the delete
-	 * back. The caller reads its result right after the worker exits, so a
-	 * short window is enough.
+	 * Read only on purpose. The caller may be a plpgsql loop (rebuild_sync_tables)
+	 * that runs several tasks in one transaction; a write here would give it an xid
+	 * and the next task would be rejected as "already written". Rows nobody
+	 * collected are removed by the worker in its own session.
+	 *
+	 * The worker committed after the caller's snapshot was taken, so look with a
+	 * fresh one.
 	 */
-	(void) SPI_execute("DELETE FROM lake_sync.task_results WHERE finished_at < now() - interval '5 minutes'",
-					   false, 0);
-
 	values[0] = Int64GetDatum(taskId);
-	if (SPI_execute_with_args("DELETE FROM lake_sync.task_results WHERE task_id = $1 RETURNING ok, message",
-							  1, types, values, NULL, false, 0) == SPI_OK_DELETE_RETURNING &&
+	PushActiveSnapshot(GetLatestSnapshot());
+	rc = SPI_execute_with_args("SELECT ok, message FROM lake_sync.task_results WHERE task_id = $1",
+							   1, types, values, NULL, true, 0);
+	PopActiveSnapshot();
+	if (rc == SPI_OK_SELECT &&
 		SPI_processed == 1)
 	{
 		bool		isnull;
+		char	   *m;
 
 		ok = DatumGetBool(SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull));
+		m = SPI_getvalue(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 2);
 		if (!ok)
-		{
-			char	   *m = SPI_getvalue(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 2);
-
 			*errmsg = MemoryContextStrdup(callerCtx, m ? m : "lake_sync task failed");
-		}
+		else if (m != NULL)
+			notices = MemoryContextStrdup(callerCtx, m);
 	}
 	else
 		*errmsg = MemoryContextStrdup(callerCtx,
 									  "lake_sync task finished without a result (worker crashed?)");
 	SPI_finish();
+	if (notices != NULL)
+		replay_task_notices(notices);
 	return ok;
 }
 
@@ -298,6 +449,7 @@ lake_sync_run_task(const char *op, Oid heap, const char *arg, Oid userid, char *
 	memset(&payload, 0, sizeof(payload));
 	payload.dboid = MyDatabaseId;
 	payload.userid = userid;
+	payload.loginid = task_login_role(userid);
 	payload.heap = heap;
 	payload.taskId = ((int64) MyProcPid << 32) | (++TaskCounter & 0xFFFFFFFF);
 	strlcpy(payload.op, op, sizeof(payload.op));

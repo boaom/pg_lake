@@ -36,7 +36,7 @@ INSERT INTO doc_orders VALUES (9999,'paused_row',99.99,now());
 SELECT 'heap' src, count(*) FROM doc_orders UNION ALL SELECT 'mirror', count(*) FROM doc_orders_duckdb_sync;
 SELECT lake_sync.resume_sync('doc_orders'::regclass);
 SELECT table_name, sync_state FROM lake_sync.sync_status WHERE table_name='doc_orders';
-SELECT * FROM pg_catalog.sync_status;  -- 期望报错（文档差异）
+SELECT * FROM pg_catalog.sync_status;  -- 1.12 起可用（G2）
 
 \echo '== 5. reset_sync =='
 SELECT lake_sync.reset_sync('doc_orders'::regclass::oid);
