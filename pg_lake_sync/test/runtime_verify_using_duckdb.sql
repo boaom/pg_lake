@@ -1,14 +1,15 @@
 -- Runtime verification of USING duckdb column-store tables
 -- (DuckDB 加速功能.md: 列存表 - data types, CTAS, LIKE, DML, DDL, COPY, pushdown).
 -- Run against a database with pg_lake installed (CREATE EXTENSION pg_lake CASCADE)
--- and pg_lake_sync 1.17 preloaded (sections 9 and 10 need 1.17), as a superuser:
+-- and pg_lake_sync 1.18 preloaded (sections 9 and 10 need 1.17; 2b, 2c and 4 need
+-- 1.18), as a superuser:
 --   psql -X -d <db> -f test/runtime_verify_using_duckdb.sql
 -- Every "ok" column must be true.
 \set ON_ERROR_STOP 1
 \pset pager off
 
-DROP TABLE IF EXISTS dk_types, dk_types2, dk_ctas, dk_like, dk_copy, dk_heap, dk_ddl,
-  dk_q3, dk_q3_heap, dk_q3_ice CASCADE;
+DROP TABLE IF EXISTS dk_types, dk_types2, dk_types3, dk_num, dk_num_off, dk_ctas, dk_like,
+  dk_copy, dk_heap, dk_ddl, dk_q3, dk_q3_heap, dk_q3_ice CASCADE;
 DROP FUNCTION IF EXISTS dk_q3_double(int);
 
 -- true when sql raises an error whose message contains pattern
@@ -67,22 +68,48 @@ CREATE TABLE dk_types2 (
 INSERT INTO dk_types2 VALUES
   (7, 1.5, 2.25, 'abc', 'xy', '2026-12-16', '12:34:56',
    ARRAY[1, 9000000000], ARRAY[1.25, 2.5], ARRAY['p', 'q']);
--- char(n) is compared after rtrim(): the value is stored blank-padded,
--- and DuckDB treats bpchar as plain VARCHAR, so a pushed-down c = 'xy' does
--- not keep PostgreSQL's trailing-space semantics (known pg_lake_table
--- difference, printed below; synced tables avoid it because the router keeps
--- char(n) queries on the heap, see test/runtime_verify_routing_bpchar.sql).
-SELECT s = 7 AND r = 1.5 AND d = 2.25 AND vc = 'abc' AND rtrim(c) = 'xy'
+-- 1.18: char(n) of a USING duckdb table is created as varchar(n), with a
+-- NOTICE (lake_sync.column_store_char_as_varchar). DuckDB compares bpchar as
+-- plain VARCHAR, so before 1.18 the blank-padded value made a pushed-down
+-- c = 'xy' match 0 rows and c::text give [xy ]; varchar(n) gives the
+-- PostgreSQL results. Synced tables are not changed: the router keeps their
+-- char(n) queries on the heap (test/runtime_verify_routing_bpchar.sql).
+SELECT s = 7 AND r = 1.5 AND d = 2.25 AND vc = 'abc' AND c = 'xy'
    AND dt = '2026-12-16'::date AND tm = '12:34:56'::time
    AND ba = ARRAY[1, 9000000000]::bigint[]
    AND na = ARRAY[1.25, 2.5]::numeric[]
    AND va = ARRAY['p', 'q']::varchar[] AS ok_roundtrip2
   FROM dk_types2;
-SELECT pg_typeof(c)::text = 'character' AND octet_length(c) = 3 AS ok_char_type_padded FROM dk_types2;
-\echo 'known difference: rows matching WHERE c = ''xy'' (PostgreSQL heap gives 1)'
-SELECT count(*) AS known_gap_char_where_rows FROM dk_types2 WHERE c = 'xy';
-\echo 'known difference: pushed-down c::text keeps the padding (PostgreSQL gives [xy])'
-SELECT '[' || c::text || ']' AS known_gap_char_text FROM dk_types2;
+SELECT format_type(atttypid, atttypmod) = 'character varying(3)' AS ok_char_as_varchar
+  FROM pg_attribute WHERE attrelid = 'dk_types2'::regclass AND attname = 'c';
+SELECT octet_length(c) = 2 AS ok_char_no_padding FROM dk_types2;
+SELECT count(*) = 1 AS ok_char_where_rows FROM dk_types2 WHERE c = 'xy';
+SELECT '[' || c::text || ']' = '[xy]' AS ok_char_text FROM dk_types2;
+-- lake_sync.column_store_char_as_varchar = off keeps char(n), as before 1.18
+SET lake_sync.column_store_char_as_varchar = off;
+CREATE TABLE dk_types3 (c char(3)) USING duckdb;
+RESET lake_sync.column_store_char_as_varchar;
+SELECT format_type(atttypid, atttypmod) = 'character(3)' AS ok_char_guc_off
+  FROM pg_attribute WHERE attrelid = 'dk_types3'::regclass AND attname = 'c';
+
+\echo '=== 2c. unbounded numeric becomes numeric(38,9) (1.18, lake_sync.column_store_exact_numeric)'
+CREATE TABLE dk_num (id int, n numeric, na numeric[]) USING duckdb;
+INSERT INTO dk_num VALUES (1, 1.23456789012, ARRAY[1.5, 2.25]),
+                          (2, 12345678901234567890.5, '{}');
+SELECT (SELECT string_agg(format_type(atttypid, atttypmod), ',' ORDER BY attnum)
+          FROM pg_attribute WHERE attrelid = 'dk_num'::regclass AND attnum > 1 AND NOT attisdropped)
+         = 'numeric(38,9),numeric(38,9)[]' AS ok_numeric_exact_type,
+       (SELECT n FROM dk_num WHERE id = 1) = 1.234567890 AS ok_numeric_rounded_scale,
+       (SELECT n FROM dk_num WHERE id = 2) = 12345678901234567890.5 AS ok_numeric_exact_value,
+       (SELECT sum(n) FROM dk_num) = 12345678901234567891.734567890 AS ok_numeric_exact_sum,
+       (SELECT na FROM dk_num WHERE id = 1) = ARRAY[1.5, 2.25]::numeric[] AS ok_numeric_array,
+       pg_temp.raises('INSERT INTO dk_num (id, n) VALUES (3, 1e30)', 'numeric field overflow') AS ok_numeric_overflow;
+-- lake_sync.column_store_exact_numeric = off: pg_lake stores double precision, as before 1.18
+SET lake_sync.column_store_exact_numeric = off;
+CREATE TABLE dk_num_off (n numeric) USING duckdb;
+RESET lake_sync.column_store_exact_numeric;
+SELECT format_type(atttypid, atttypmod) = 'double precision' AS ok_numeric_guc_off
+  FROM pg_attribute WHERE attrelid = 'dk_num_off'::regclass AND attname = 'n';
 
 \echo '=== 3. DML: INSERT, UPDATE, DELETE, TRUNCATE'
 INSERT INTO dk_types (id, n, t) SELECT g, g, 'row' || g FROM generate_series(10, 19) g;
@@ -93,12 +120,15 @@ SELECT count(*) = 7 AS ok_count,
   FROM dk_types;
 
 \echo '=== 4. CTAS and LIKE'
+-- n * 2 has no typmod: 1.18 creates n2 as numeric(38,9) (double precision before)
 CREATE TABLE dk_ctas USING duckdb AS SELECT id, n * 2 AS n2, t FROM dk_types WHERE id >= 10;
 CREATE TABLE dk_like (LIKE dk_types) USING duckdb;
 INSERT INTO dk_like SELECT * FROM dk_types;
 SELECT (SELECT relkind FROM pg_class WHERE oid = 'dk_ctas'::regclass) = 'f' AS ok_ctas_lake,
        (SELECT count(*) FROM dk_ctas) = 5 AS ok_ctas_rows,
        (SELECT sum(n2) FROM dk_ctas) = 120 AS ok_ctas_values,
+       (SELECT format_type(atttypid, atttypmod) FROM pg_attribute
+         WHERE attrelid = 'dk_ctas'::regclass AND attname = 'n2') = 'numeric(38,9)' AS ok_ctas_exact_numeric,
        (SELECT relkind FROM pg_class WHERE oid = 'dk_like'::regclass) = 'f' AS ok_like_lake,
        (SELECT count(*) FROM dk_like) = 7 AS ok_like_rows;
 
@@ -195,7 +225,8 @@ SELECT to_regclass('dk_user_heap') IS NULL AS ok_nonsuperuser_drop;
 REVOKE CREATE, USAGE ON SCHEMA public FROM dk_plain_user;
 DROP ROLE dk_plain_user;
 
-DROP TABLE dk_types, dk_types2, dk_ctas, dk_like, dk_copy, dk_heap, dk_ddl, dk_q3_heap, dk_q3_ice;
+DROP TABLE dk_types, dk_types2, dk_types3, dk_num, dk_num_off, dk_ctas, dk_like, dk_copy, dk_heap,
+  dk_ddl, dk_q3_heap, dk_q3_ice;
 DROP FUNCTION dk_q3_double(int);
 SELECT count(*) = 0 AS ok_registry_empty FROM lake_sync.column_store_tables;
 \echo '=== done'

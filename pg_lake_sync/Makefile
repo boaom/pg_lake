@@ -13,7 +13,8 @@ DATA = pg_lake_sync--1.0.sql pg_lake_sync--1.0--1.1.sql pg_lake_sync--1.1--1.2.s
        pg_lake_sync--1.13--1.14.sql \
        pg_lake_sync--1.14--1.15.sql \
        pg_lake_sync--1.15--1.16.sql \
-       pg_lake_sync--1.16--1.17.sql
+       pg_lake_sync--1.16--1.17.sql \
+       pg_lake_sync--1.17--1.18.sql
 SOURCES := $(wildcard src/*.c)
 OBJS := $(patsubst %.c,%.o,$(sort $(SOURCES)))
 PGFILEDESC = "pg_lake_sync - heap to Iceberg mirror sync"

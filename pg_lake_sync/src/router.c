@@ -1169,6 +1169,15 @@ is_column_store_table(Oid relid)
 	return result;
 }
 
+/* for ddl_hook.c: columns added to a column-store table are adjusted too (1.18) */
+bool		lake_sync_is_column_store_table(Oid relid);
+
+bool
+lake_sync_is_column_store_table(Oid relid)
+{
+	return is_column_store_table(relid);
+}
+
 static void
 column_store_require_pushdown(Query *parse)
 {

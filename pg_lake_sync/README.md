@@ -23,7 +23,7 @@ pgduck_server) and on PostgreSQL 18.3 (Linux, S3); see `test/runtime_verify_*.sq
     CREATE EXTENSION pg_lake CASCADE;
 
 ## Use
-    SELECT lake_sync.create_sync('public.orders'::regclass);   -- optional 2nd arg: mirror_storage (default 'duckdb')
+    SELECT lake_sync.create_sync('public.orders'::regclass);   -- optional 2nd arg: mirror_storage, 'duckdb' (default) or 'iceberg', same storage (see 20)
     SELECT * FROM lake_sync.sync_status;   -- also available as pg_catalog.sync_status (1.12+)
 
 ## Known limitations (M1)
@@ -110,13 +110,16 @@ pgduck_server) and on PostgreSQL 18.3 (Linux, S3); see `test/runtime_verify_*.sq
    - TEMP and UNLOGGED are rejected.
    - `ALTER COLUMN ... TYPE` accepts only the Iceberg type promotions (int2 -> int4 -> int8,
      float4 -> float8, numeric(P,S) -> numeric(P',S) with P' > P). Other changes are rejected.
-   - Unbounded `numeric` (including CTAS expression columns) is stored as double precision.
+   - Before 1.18 unbounded `numeric` (including CTAS expression columns) was stored as double
+     precision. Since 1.18 it is created as `numeric(38,9)`. See 20.
    - Before 1.17 a correlated-subquery UPDATE ran instead of raising `require full query
      pushdown`. See 19.
-   - `char(n)` values are stored blank-padded, and DuckDB treats them as plain VARCHAR.
-     Pushed-down `WHERE c = 'xy'` matches no rows, and `c::text` keeps the padding.
-     Compare with `rtrim(c)` instead. The filter is pushed into the Parquet scan even with
-     `enable_full_query_pushdown = off`.
+   - Before 1.18 `char(n)` values were stored blank-padded, and DuckDB treats them as plain
+     VARCHAR: pushed-down `WHERE c = 'xy'` matched no rows, and `c::text` kept the padding
+     (`rtrim(c)` compared correctly). The filter is pushed into the Parquet scan even with
+     `enable_full_query_pushdown = off`. Since 1.18 `char(n)` is created as `varchar(n)`. See 20.
+     With `lake_sync.column_store_char_as_varchar = off`, and for tables created before 1.18,
+     the old behaviour remains.
 
    See `test/runtime_verify_using_duckdb.sql`.
 15. (1.15) The doc's settings that pg_lake does not define are defined by pg_lake_sync, and each one takes effect:
@@ -198,6 +201,43 @@ pgduck_server) and on PostgreSQL 18.3 (Linux, S3); see `test/runtime_verify_*.sq
    See `test/runtime_verify_using_duckdb.sql` (sections 9 and 10) and
    `test/runtime_verify_column_store_upgrade.sql` (1.16 -> 1.17, run it in an empty scratch
    database).
+20. (1.18) Column types of column-store tables, and registering older column-store tables.
+   - Unbounded `numeric` columns of `USING duckdb` tables are created as `numeric(P,S)` instead
+     of double precision. This covers explicit columns, `LIKE`, CTAS expression columns (such as
+     `n * 2`) and `ALTER TABLE ... ADD COLUMN`. P and S are
+     `pg_lake_table.unbounded_numeric_default_precision` and `_scale` (38 and 9 by default).
+     Extra fractional digits are rounded; a value with more than P - S integer digits is rejected
+     with `numeric field overflow`. A NOTICE names each changed column.
+     `lake_sync.column_store_exact_numeric` (user, default on) set to off keeps double precision.
+   - `char(n)`, including bare `char` (char(1)), is created as `varchar(n)`, with a NOTICE.
+     Pushed-down `WHERE c = 'xy'` then matches like on a heap table, and `c::text` has no
+     padding. CTAS drops the trailing blanks of the inserted values (the usual char-to-varchar
+     cast). `lake_sync.column_store_char_as_varchar` (user, default on) set to off keeps `char(n)`.
+   - Arrays of both change the same way. Domains are not changed. `USING iceberg` tables, sync
+     mirrors and existing columns keep their types. The change is made by the library, so it
+     applies as soon as the 1.18 library is loaded, also on an older schema.
+   - How: pg_lake turns `CREATE TABLE ... USING iceberg` (with `LIKE` expanded) and the CTAS
+     column list into `CREATE FOREIGN TABLE ... SERVER pg_lake_iceberg` and runs its utility
+     handlers again. pg_lake_sync registers a handler of its own; it is registered last, so it
+     runs first and changes the column types of the table being created with `USING duckdb`
+     before pg_lake converts unbounded numerics to double. The mark is cleared at the end of the
+     statement and at (sub)transaction abort.
+   - `lake_sync.register_column_store(regclass)` lists an existing pg_lake Iceberg table in
+     `lake_sync.column_store_tables`, so 19 applies to it. Use it for `USING duckdb` tables
+     created before 1.17, which cannot be told apart from `USING iceberg` tables.
+     `lake_sync.unregister_column_store(regclass)` removes a table from the list. Both:
+     - return false when nothing changed (already listed / not listed);
+     - take effect in every session at once (relcache invalidation, no TTL);
+     - reject heap tables and sync mirrors;
+     - are not granted to PUBLIC (superusers; `GRANT EXECUTE` to delegate).
+   - `create_sync`'s optional `mirror_storage` accepts `'duckdb'` (default) and `'iceberg'`.
+     They mean the same storage: the mirror is always a pg_lake Iceberg table, and the value is
+     only recorded in `sync_tables.mirror_storage_type`.
+
+   See `test/runtime_verify_using_duckdb.sql` (sections 2b, 2c and 4) and
+   `test/runtime_verify_column_store_118.sql` (1.17 -> 1.18, registration in this and another
+   session, ADD COLUMN, mirrors unchanged; run it in an empty scratch database with
+   `-v psql_bin=/path/to/psql`).
 
 ## M2 API
     SELECT lake_sync.pause_sync('public.orders');

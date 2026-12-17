@@ -54,16 +54,23 @@
 #include "commands/extension.h"
 #include "executor/spi.h"
 #include "miscadmin.h"
+#include "nodes/makefuncs.h"
 #include "nodes/parsenodes.h"
+#include "parser/parse_type.h"
 #include "replication/slot.h"
 #include "storage/spin.h"
 #include "tcop/utility.h"
 #include "utils/builtins.h"
+#include "utils/guc.h"
+#include "utils/inval.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/snapmgr.h"
+#include "utils/syscache.h"
 
 #include "pg_extension_base/base_workers.h"
+#include "pg_lake/ddl/utility_hook.h"
+#include "pg_lake/pgduck/numeric.h"
 #include "pg_lake/util/rel_utils.h"
 
 extern bool lake_sync_run_task(const char *op, Oid heap, const char *arg,
@@ -164,6 +171,202 @@ column_store_forget_dropped(void)
 					  InvalidOid);
 }
 
+/*
+ * 1.18: exact numeric and char(n) on column-store tables.
+ *
+ * pg_lake stores an unbounded numeric column as double precision, and DuckDB
+ * compares char(n) as plain VARCHAR (the stored value keeps its blank padding,
+ * so a pushed-down WHERE c = 'xy' matches nothing). For tables created with
+ * USING duckdb, and for columns added to them later, an unbounded numeric
+ * becomes numeric(P,S), with P and S from pg_lake_table.unbounded_numeric_
+ * default_precision / _scale (38 and 9 by default), and char(n) becomes
+ * varchar(n). Arrays of either change the same way.
+ * lake_sync.column_store_exact_numeric and lake_sync.column_store_char_as_varchar
+ * turn each change off.
+ *
+ * The change is made by a pg_lake utility statement handler. pg_lake turns
+ * CREATE TABLE ... USING iceberg (LIKE expanded) and CREATE TABLE ... USING
+ * iceberg AS SELECT (columns taken from the query) into CREATE FOREIGN TABLE
+ * ... SERVER pg_lake_iceberg and runs its handlers again. This handler is
+ * registered after pg_lake_table's (pg_lake_sync is preloaded last), so it is
+ * called before them and sees the full column list before pg_lake converts
+ * unbounded numerics to double. CTAS inserts the query result afterwards with
+ * the usual assignment casts (char to varchar drops the trailing blanks).
+ * USING iceberg tables and sync mirrors are not changed.
+ */
+static bool LakeSyncColumnStoreExactNumeric = true;
+static bool LakeSyncColumnStoreCharAsVarchar = true;
+
+/*
+ * The table a CREATE TABLE ... USING duckdb [AS] is creating, while it runs.
+ * Reset at (sub)transaction abort, so an error never leaves it behind.
+ */
+static RangeVar *CreatingColumnStore = NULL;
+
+extern bool lake_sync_is_column_store_table(Oid relid);
+
+static bool
+same_relation_name(const RangeVar *a, const RangeVar *b)
+{
+	if (a == NULL || b == NULL || a->relname == NULL || b->relname == NULL ||
+		strcmp(a->relname, b->relname) != 0)
+		return false;
+	/* pg_lake fills in the schema of an unqualified name on the way */
+	return a->schemaname == NULL || b->schemaname == NULL ||
+		strcmp(a->schemaname, b->schemaname) == 0;
+}
+
+/* typmod of numeric(P,S) for pg_lake's unbounded-numeric defaults (as make_numeric_typmod) */
+static int32
+column_store_numeric_typmod(void)
+{
+	return ((UnboundedNumericDefaultPrecision << 16) |
+			(UnboundedNumericDefaultScale & 0x7ff)) + VARHDRSZ;
+}
+
+/*
+ * Type a column-store column gets instead of typid/typmod, or InvalidOid to
+ * keep it. *isNumeric tells which change it is.
+ */
+static Oid
+column_store_type(Oid typid, int32 typmod, int32 *newmod, bool *isNumeric)
+{
+	Oid			elem = get_element_type(typid);
+	Oid			scalar = OidIsValid(elem) ? elem : typid;
+	Oid			result;
+
+	if (scalar == NUMERICOID && typmod == -1 && LakeSyncColumnStoreExactNumeric)
+	{
+		result = NUMERICOID;
+		*newmod = column_store_numeric_typmod();
+		*isNumeric = true;
+	}
+	else if (scalar == BPCHAROID && LakeSyncColumnStoreCharAsVarchar)
+	{
+		result = VARCHAROID;
+		*newmod = typmod;		/* length + VARHDRSZ for both, or -1 */
+		*isNumeric = false;
+	}
+	else
+		return InvalidOid;
+	return OidIsValid(elem) ? get_array_type(result) : result;
+}
+
+static void
+column_store_adjust_columns(List *elts, const char *relname)
+{
+	ListCell   *lc;
+
+	foreach(lc, elts)
+	{
+		ColumnDef  *cd = (ColumnDef *) lfirst(lc);
+		Type		tup;
+		int32		typmod = -1;
+		int32		newmod = -1;
+		bool		isNumeric = false;
+		Oid			typid;
+		Oid			newtyp;
+
+		if (!IsA(cd, ColumnDef) || cd->typeName == NULL)
+			continue;
+		/* missing_ok: serial and the like are resolved later, by PostgreSQL */
+		tup = LookupTypeName(NULL, cd->typeName, &typmod, true);
+		if (!HeapTupleIsValid(tup))
+			continue;
+		typid = ((Form_pg_type) GETSTRUCT(tup))->oid;
+		ReleaseSysCache(tup);
+
+		newtyp = column_store_type(typid, typmod, &newmod, &isNumeric);
+		if (!OidIsValid(newtyp))
+			continue;
+		cd->typeName = makeTypeNameFromOid(newtyp, newmod);
+		if (isNumeric)
+			ereport(NOTICE,
+					(errmsg("column \"%s\" of column-store table \"%s\" is created as %s",
+							cd->colname, relname, format_type_with_typemod(newtyp, newmod)),
+					 errdetail("Unbounded numeric is stored with the precision and scale of "
+							   "pg_lake_table.unbounded_numeric_default_precision and _scale; "
+							   "extra fractional digits are rounded, larger values are rejected."),
+					 errhint("Set lake_sync.column_store_exact_numeric = off to store it as "
+							 "double precision, as before 1.18.")));
+		else
+			ereport(NOTICE,
+					(errmsg("column \"%s\" of column-store table \"%s\" is created as %s",
+							cd->colname, relname, format_type_with_typemod(newtyp, newmod)),
+					 errdetail("DuckDB compares char(n) as plain text, so its blank padding would "
+							   "change comparison results; varchar(n) compares the same in "
+							   "PostgreSQL and DuckDB."),
+					 errhint("Set lake_sync.column_store_char_as_varchar = off to keep char(n), "
+							 "as before 1.18.")));
+	}
+}
+
+/* pg_lake utility handler; never handles the statement itself */
+static bool
+column_store_utility_handler(ProcessUtilityParams * params, void *arg)
+{
+	Node	   *stmt = params->plannedStmt->utilityStmt;
+
+	if (IsA(stmt, CreateForeignTableStmt))
+	{
+		CreateForeignTableStmt *cfs = (CreateForeignTableStmt *) stmt;
+
+		if (CreatingColumnStore == NULL || cfs->servername == NULL ||
+			!IsPgLakeIcebergServerName(cfs->servername) ||
+			cfs->base.partbound != NULL ||
+			!same_relation_name(cfs->base.relation, CreatingColumnStore))
+			return false;
+		if (params->readOnlyTree)
+			cfs = (CreateForeignTableStmt *) CopyUtilityStmt(params);
+		column_store_adjust_columns(cfs->base.tableElts, cfs->base.relation->relname);
+	}
+	else if (IsA(stmt, AlterTableStmt) && !RecoveryInProgress())
+	{
+		AlterTableStmt *ats = (AlterTableStmt *) stmt;
+		bool		addsColumn = false;
+		ListCell   *lc;
+		Oid			relid;
+
+		foreach(lc, ats->cmds)
+		{
+			if (((AlterTableCmd *) lfirst(lc))->subtype == AT_AddColumn)
+				addsColumn = true;
+		}
+		if (!addsColumn || ats->relation == NULL)
+			return false;
+		relid = RangeVarGetRelid(ats->relation, NoLock, true);
+		if (!OidIsValid(relid) || !lake_sync_is_column_store_table(relid))
+			return false;
+		if (params->readOnlyTree)
+			ats = (AlterTableStmt *) CopyUtilityStmt(params);
+		foreach(lc, ats->cmds)
+		{
+			AlterTableCmd *cmd = (AlterTableCmd *) lfirst(lc);
+
+			if (cmd->subtype == AT_AddColumn && cmd->def != NULL && IsA(cmd->def, ColumnDef))
+				column_store_adjust_columns(list_make1(cmd->def), ats->relation->relname);
+		}
+	}
+	return false;				/* pg_lake's handlers still run */
+}
+
+/*
+ * lake_sync.column_store_invalidate(oid): relcache invalidation, so every
+ * backend rereads whether a table is listed in lake_sync.column_store_tables
+ * after register_column_store / unregister_column_store (1.18).
+ */
+PG_FUNCTION_INFO_V1(lake_sync_column_store_invalidate);
+
+Datum
+lake_sync_column_store_invalidate(PG_FUNCTION_ARGS)
+{
+	Oid			relid = PG_GETARG_OID(0);
+
+	if (SearchSysCacheExists1(RELOID, ObjectIdGetDatum(relid)))
+		CacheInvalidateRelcacheByRelid(relid);
+	PG_RETURN_VOID();
+}
+
 /* replication slot of a dropped pg_lake_sync, dropped at commit (TopTransactionContext) */
 typedef struct DroppedSlot
 {
@@ -205,6 +408,21 @@ lake_sync_ddl_init(void)
 	ProcessUtility_hook = lake_sync_process_utility;
 	RegisterXactCallback(lake_sync_drop_xact_callback, NULL);
 	RegisterSubXactCallback(lake_sync_drop_subxact_callback, NULL);
+
+	DefineCustomBoolVariable("lake_sync.column_store_exact_numeric",
+							 "Create unbounded numeric columns of USING duckdb tables as numeric(P,S).",
+							 "P and S are pg_lake_table.unbounded_numeric_default_precision and _scale. "
+							 "When off, pg_lake stores them as double precision.",
+							 &LakeSyncColumnStoreExactNumeric, true,
+							 PGC_USERSET, 0, NULL, NULL, NULL);
+	DefineCustomBoolVariable("lake_sync.column_store_char_as_varchar",
+							 "Create char(n) columns of USING duckdb tables as varchar(n).",
+							 "DuckDB compares char(n) as plain text, without PostgreSQL's blank padding.",
+							 &LakeSyncColumnStoreCharAsVarchar, true,
+							 PGC_USERSET, 0, NULL, NULL, NULL);
+
+	/* registered after pg_lake_table's handlers, so it runs before them */
+	RegisterUtilityStatementHandler(column_store_utility_handler, NULL);
 }
 
 /* ---- creating backend: queue the new table ----------------------------- */
@@ -600,6 +818,7 @@ lake_sync_drop_xact_callback(XactEvent event, void *arg)
 		default:
 			/* commit, abort, prepare: the list lived in TopTransactionContext */
 			SlotsToDrop = NIL;
+			CreatingColumnStore = NULL;
 			break;
 	}
 }
@@ -610,6 +829,8 @@ lake_sync_drop_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
 {
 	ListCell   *lc;
 
+	if (event == SUBXACT_EVENT_ABORT_SUB)
+		CreatingColumnStore = NULL;	/* a failed CREATE TABLE ... USING duckdb */
 	if (SlotsToDrop == NIL)
 		return;
 	if (event == SUBXACT_EVENT_ABORT_SUB)
@@ -654,6 +875,8 @@ lake_sync_process_utility(PlannedStmt *pstmt, const char *queryString,
 
 	RangeVar   *duckdbRel = NULL;	/* new column-store table, registered after */
 	bool		duckdbIfNotExists = false;
+	RangeVar   *columnStoreTarget = NULL;	/* columns adjusted by the pg_lake handler */
+	RangeVar   *savedCreating;
 
 	/*
 	 * CREATE TABLE ... USING duckdb [AS ...] / (LIKE ...) USING duckdb: a
@@ -680,6 +903,7 @@ lake_sync_process_utility(PlannedStmt *pstmt, const char *queryString,
 
 			dcs->accessMethod = pstrdup("iceberg");
 			duckdbRel = dcs->relation;
+			columnStoreTarget = dcs->relation;
 			duckdbIfNotExists = dcs->if_not_exists;
 		}
 		else
@@ -690,6 +914,7 @@ lake_sync_process_utility(PlannedStmt *pstmt, const char *queryString,
 			if (ctas->objtype == OBJECT_TABLE)
 			{
 				duckdbRel = ctas->into->rel;
+				columnStoreTarget = ctas->into->rel;
 				duckdbIfNotExists = ctas->if_not_exists;
 			}
 		}
@@ -786,12 +1011,19 @@ lake_sync_process_utility(PlannedStmt *pstmt, const char *queryString,
 		dropCheck = true;
 	}
 
+	/* restored below; an error resets it in the (sub)transaction abort callback */
+	savedCreating = CreatingColumnStore;
+	if (columnStoreTarget != NULL)
+		CreatingColumnStore = columnStoreTarget;
+
 	if (PrevProcessUtility)
 		PrevProcessUtility(pstmt, queryString, readOnlyTree, context,
 						   params, queryEnv, dest, qc);
 	else
 		standard_ProcessUtility(pstmt, queryString, readOnlyTree, context,
 								params, queryEnv, dest, qc);
+
+	CreatingColumnStore = savedCreating;
 
 	if (syncRel != NULL)
 		queue_pending_create(RangeVarGetRelid(syncRel, NoLock, false));

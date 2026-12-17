@@ -4,6 +4,8 @@
 --   pg_lake_table.enable_heap_filter_pushdown  (USERSET)  filtered queries stay on heap when off
 --   pg_lake.enabled                            (SIGHUP)   no routing and no apply when off
 --   pg_lake_engine.duckdb_replication          (SIGHUP)   no apply when off, catches up when on
+--   lake_sync.column_store_exact_numeric       (USERSET)  1.18; effect checked by runtime_verify_using_duckdb.sql 2c
+--   lake_sync.column_store_char_as_varchar     (USERSET)  1.18; effect checked by runtime_verify_using_duckdb.sql 2b
 -- pg_lake_engine.enable_duckdb_features is PGC_POSTMASTER and needs a restart; it is checked
 -- by test/runtime_verify_enable_duckdb_features.sql (three phases, restart in between).
 -- Uses ALTER SYSTEM + pg_reload_conf(), so run as superuser on a test server:
@@ -34,7 +36,7 @@ BEGIN
 END $$;
 
 \echo '=== 0. all documented settings exist with the documented context'
-SELECT count(*) = 7 AS ok_all_present,
+SELECT count(*) = 9 AS ok_all_present,
        bool_and(CASE name
          WHEN 'pg_lake_engine.enable_duckdb_features'   THEN context = 'postmaster'
          WHEN 'pg_lake_engine.duckdb_replication'       THEN context = 'sighup'
@@ -44,7 +46,11 @@ SELECT count(*) = 7 AS ok_all_present,
  WHERE name IN ('pg_lake_engine.enable_duckdb_features', 'pg_lake_engine.duckdb_replication',
                 'pg_lake.enabled', 'pg_lake_table.enable_full_query_pushdown',
                 'pg_lake_table.enable_heap_query_pushdown', 'pg_lake_table.enable_heap_filter_pushdown',
-                'lake_sync.routing_debug');
+                'lake_sync.routing_debug', 'lake_sync.column_store_exact_numeric',
+                'lake_sync.column_store_char_as_varchar');
+SELECT bool_and(context = 'user' AND boot_val = 'on') AS ok_118_gucs_userset_default_on
+  FROM pg_settings
+ WHERE name IN ('lake_sync.column_store_exact_numeric', 'lake_sync.column_store_char_as_varchar');
 
 CREATE TABLE gu_t (id bigint PRIMARY KEY, v int);
 INSERT INTO gu_t SELECT g, g FROM generate_series(1, 100) g;

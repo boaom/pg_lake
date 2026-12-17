@@ -1,6 +1,6 @@
 # pg_lake_sync extension
 comment = 'Sync heap tables to pg_lake mirrors via logical decoding'
-default_version = '1.17'
+default_version = '1.18'
 module_pathname = '$libdir/pg_lake_sync'
 relocatable = false
 schema = lake_sync

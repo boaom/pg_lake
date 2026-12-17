@@ -5,6 +5,7 @@
 - 建立日期：2026-12-16
 - 用法：每项补完并验证通过后，把 `[ ]` 改成 `[x]`，并在「验证」一栏写上测试文件或命令。全部勾选即视为与文档对齐。
 - 说明：编号 G 是已确认的缺口，D 是行为差异（需要决定是否对齐），C 是待核实项（可能已经满足，也可能是缺口），OK 是已验证对齐的项。
+- 勘误：规格文档与实现不一致、以实现为准的地方，统一记在 [`duckdb-doc-errata.md`](duckdb-doc-errata.md)（E1~E23），规格文档本身没有改。
 
 ---
 
@@ -25,7 +26,11 @@
     - `test/runtime_verify_slot_pool.sql`（`pls_d1`，1.14 → 1.15 升级后）8 段全部通过：22 张表只占 1 个槽、1 个 publication；暂停表的变更进 spool，其它表照常 apply，`resume_sync` 后重放完 spool 为 0；`force_sync` 一张表后，它读到的其它表的变更随后由 worker apply；`reset_sync` 的 NOTICE 与文档一致；ERROR 表的变更保存在 spool，`reset_sync` 恢复；`drop_sync` / `DROP TABLE` 后仍只有 1 个槽，其余表照常同步；分区表（含跨分区 UPDATE）。结束时 `confirmed_flush_lsn = consumed_lsn`，spool 为 0，服务端日志无新 ERROR/WARNING。
     - `test/runtime_verify_pool_upgrade.sql`（新库 `pls_up14`：装 1.14，建旧式每表槽同步，升级到 1.15，`reset_sync` 迁移）通过：旧槽和旧 publication 已删，迁移后增量同步正常。
     - 已有回归（`runtime_verify_nopk_replica_full`、`concurrent_create_sync`、`column_mapping`、`rebuild_sync_multi`、`drop_extension`）在新的 1.15 库上重跑全部通过。`drop_extension` 的计数改为同时统计 `sync_pool_*`。
-  - 未验证 / 差异：每个库只用一个池槽（`_0`），不会按表数扩成多个；没做「预留 10~16 个槽」的容量压测。
+  - 差异：每个库只用一个池槽（`_0`），不会按表数扩成多个。
+  - 容量测试（1.18，2026-12-17，本地 PG 16.15，`test/capacity_sync_tables.sh`，不改服务器设置）：N=100 和 N=500 都 PASS，全程只有 1 个池槽、0 个旧式槽，没有表离开 ACTIVE。
+    - N=100：create_sync 共 4.20 秒（每表 0.04 秒）；32000 条变更在最后一次写入后 19.28 秒追平；spool 最大 0，`sync_lag_seconds` 最大 10；heap = 镜像，共 18003 行；空闲时单行延迟约 1 秒。
+    - N=500：create_sync 共 19.59 秒（每表 0.04 秒）；160000 条变更 96.26 秒追平；spool 最大 0，lag 最大 14；heap = 镜像，共 90003 行；空闲时单行延迟约 1 秒。
+    - 两次吞吐都约 1660 条变更/秒，随总变更数线性增长，和表数无关。瓶颈是单个 worker 逐表写镜像，不是读槽；多个槽也还是由同一个 worker 串行 apply，所以不做多槽池。结论见勘误 E1。
   - 崩溃窗口（2026-12-17）：`test/runtime_verify_crash_window.sql` 分两阶段运行。第 1 阶段持有池锁，不让 worker 推进槽，对池成员 `cw_a` 执行 `apply_changes`（只跑一轮，不推进槽）。这时 `consumed_lsn` 是 0/518AD7D0，大于槽的 0/518A5700，`cw_b` 有 100 条变更在 spool 里。然后 `kill -9` 自己的后端，服务器进入崩溃恢复。第 2 阶段先确认恢复确实发生（UNLOGGED 标记表为空），且 `consumed_lsn` 没有回退。worker 重读同一批后，两张表都是 0/0，spool 为空，槽推进到不低于崩溃前的 `consumed_lsn`，后续增量也是 0/0。本地 PG 16.15 PASS。远端没跑：这个测试会让整台服务器崩溃重启，需要批准。
 
 - [x] **G2 `pg_catalog.sync_status` 视图**（已在 1.12 补上，提交 c6fb113）
@@ -41,13 +46,13 @@
   - 验证：`test/doc_g2_g3.sql`、`test/doc_alignment.sql`、`test/force_sync_page_boundary.sql`、`test/rebuild_sync_multi.sql` 里 `force_sync` 都返回 `t`。
   - 未验证：`force_sync` 是函数，没有单独的存储过程（CALL）版本，所以原清单里“CALL 是否兼容”这一项没有单独测。
 
-- [ ] **G4 列存表 `USING duckdb`**（1.15 实现主体，1.17 补上 Q3 的整条下推检查。还有 2 处差异在 pg_lake_table 内（差异 2、4），镜像存储也仍是 Iceberg，所以总项不勾）
+- [ ] **G4 列存表 `USING duckdb`**（1.15 实现主体，1.17 补上 Q3 的整条下推检查，1.18 对新建的列存表解决差异 2、4。1.18 之前建的表列类型不变，镜像存储也仍是 Iceberg，所以总项不勾）
   - 实现（`src/ddl_hook.c`，没有改 pg_lake）：pg_lake_sync 最后加载，它的 ProcessUtility 钩子先于 pg_lake_table 的钩子执行。钩子把 `CREATE TABLE ... USING duckdb` 和 `CREATE TABLE ... USING duckdb AS SELECT` 的访问方法改写成 `iceberg`，表因此成为 pg_lake iceberg 表（`relkind = 'f'`），查询走 DuckDB 整查询下推。只在 pg_lake_table 已安装、且不在恢复模式时改写；普通 `CREATE TABLE` 不受影响。TEMP、UNLOGGED 由 pg_lake_table 拒绝。
-  - 差异（1 经复核不是缺口，3 在 1.17 已对齐，2、4 由 pg_lake_table 实现，本仓库没有改）：
+  - 差异（1 经复核不是缺口，3 在 1.17 已对齐，2、4 在 1.18 对新建的列存表对齐；pg_lake_table 本身没有改）：
     1. （复核，2026-12-17）`ALTER COLUMN ... TYPE` 只拒绝非提升的改法。Iceberg 的类型提升可以执行：numeric(8,2)→(10,2)、int→bigint 都成功；收窄到 numeric(9,2) 会报 `not supported`（第 5 段）。
-    2. 不带精度的 `numeric` 被转成 double precision，并打 NOTICE。CTAS 里 `n * 2` 这样的表达式列也算在内。文档 CTAS 例子的合计因此显示为 `229.99999999999997`，文档里是 `200.000`。
+    2. （1.18 对新建表已对齐）1.18 起 pg_lake_sync 先把不带精度的 `numeric` 改写成 `numeric(38,9)`，与 pg_lake 的默认精度一致，结果是精确值；`lake_sync.column_store_exact_numeric = off` 时恢复下面的旧行为。原记录：不带精度的 `numeric` 被转成 double precision，并打 NOTICE。CTAS 里 `n * 2` 这样的表达式列也算在内。文档 CTAS 例子的合计因此显示为 `229.99999999999997`，文档里是 `200.000`。
     3. （1.17 已对齐）T18 的相关子查询 UPDATE 原来能正常执行，文档 Q3 说它应该报 `require full query pushdown`。现在 1.17 起建的列存表会报这个错，见 G4.7；1.17 之前建的表没有登记，行为不变。
-    4. `char(n)` 值带尾部空格存储（`octet_length = 3`），DuckDB 把 bpchar 当普通 VARCHAR。下推后 `WHERE c = 'xy'` 匹配 0 行（heap 是 1 行），`c::text` 结果是 `[xy ]`（PostgreSQL 是 `[xy]`）。`enable_full_query_pushdown = off` 时过滤仍下推到 Parquet 扫描，结果同样是 0 行。`rtrim(c) = 'xy'` 结果正确。同步表不受影响，见 C21。`test/runtime_verify_using_duckdb.sql` 第 2b 段用 `rtrim(c)` 比较，并打印这两处差异（`known_gap_char_*`）。
+    4. （1.18 对新建表已对齐）1.18 起 `char(n)` 列改写成 `varchar(n)`，并打 NOTICE。值不再补空格，`WHERE c = 'xy'` 的结果与 heap 一致；`lake_sync.column_store_char_as_varchar = off` 时恢复下面的旧行为。原记录：`char(n)` 值带尾部空格存储（`octet_length = 3`），DuckDB 把 bpchar 当普通 VARCHAR。下推后 `WHERE c = 'xy'` 匹配 0 行（heap 是 1 行），`c::text` 结果是 `[xy ]`（PostgreSQL 是 `[xy]`）。`enable_full_query_pushdown = off` 时过滤仍下推到 Parquet 扫描，结果同样是 0 行。`rtrim(c) = 'xy'` 结果正确。同步表不受影响，见 C21。`test/runtime_verify_using_duckdb.sql` 第 2b 段用 `rtrim(c)` 比较，并打印这两处差异（`known_gap_char_*`）。
   - 下面 2026-12-16 的排查结论是实现之前的记录：
   - 排查结论（2026-12-16，只读）：**当前版本没有 `duckdb` 表访问方法，不是部署问题。** 下面 11 个子项在当前版本里都无法按文档的写法测，所以都没打勾。
     - 远端 `pg_am` 里只有 `iceberg` 和 `pg_lake_iceberg` 两个表访问方法，都指向 `lake_iceberg.pg_lake_iceberg_am_handler`，没有 `duckdb`。`CREATE TABLE ... USING duckdb` 报 `access method "duckdb" does not exist`。
@@ -84,7 +89,19 @@
       - 16 个运行时脚本都在临时库里通过：using_duckdb（先执行 `CREATE EXTENSION pg_lake CASCADE`，第 1~10 段 ok 列都是 t，6 条 full pushdown 报错）、column_store_upgrade、column_mapping、nopk_replica_full、routing_*、typmod_incremental、slot_pool、gencols_upgrade、pool_upgrade（1.14 起步）、drop_owned、drop_extension、create_extension_cascade、concurrent_create_sync、slot_busy_drop。
       - `pglake_test` 仍是 1.16，`demo` 为 ACTIVE。重启后日志里没有新的 ERROR 或崩溃。
     - `lake_sync.batch_size = 100`（本地临时设置，测完恢复为 10000）：b9_small_batch 和 n7 跑了两遍，都通过，追平后 heap 和镜像都是 5000 行，没有缺行或重复行。
-    - 未验证：gucs、enable_duckdb_features、crash_window 要改服务器设置或重启，没对 1.17 重跑。
+    - gucs、enable_duckdb_features、crash_window 要改服务器设置或重启，没对 1.17 重跑；已在 1.18 上跑过，见下方「1.18 验证」。
+  - 1.18 新增（`pg_lake_sync--1.17--1.18.sql` + `src/ddl_hook.c`）：
+    - 列存表类型改写：pg_lake_sync 注册一个 pg_lake utility handler。它最后加载，所以这个 handler 最先执行。建列存表时，不带精度的 `numeric` 改成 `numeric(38,9)`，`char(n)` / `bpchar` 改成 `varchar(n)`，数组同样处理。对显式列、`LIKE`、CTAS 和 `ADD COLUMN` 都生效，每改一列打一条 NOTICE。两个 GUC 都是 USERSET、默认 on，可以分别关闭：`lake_sync.column_store_exact_numeric`、`lake_sync.column_store_char_as_varchar`。同步镜像不受影响。
+    - `lake_sync.register_column_store(regclass)` / `unregister_column_store(regclass)`：把 1.17 之前建的列存表登记进 `column_store_tables`，或取消登记，Q3 的整条下推检查随之生效或解除。只接受 `pg_lake_iceberg` 表，拒绝同步镜像；没有变化时返回 false，并让 relcache 失效。对 PUBLIC 撤销了执行权限。
+    - 1.18 之前建的列存表，列类型保持原样，差异 2、4 在这些表上仍然存在，要重建才会用新类型。
+  - 1.18 验证（本地 PG 16.15 + pg_lake 3.8，2026-12-17）：
+    - `test/runtime_verify_using_duckdb.sql` 新库 exit 0，ok 列全部为 t，覆盖三段：第 2b 段 char→varchar（没有补空格，WHERE 匹配行数和 heap 一致，`::text` 一致，GUC off 时恢复旧行为）；新增的第 2c 段 numeric（精确类型、舍入、sum、数组、溢出报错、GUC off）；第 4 段 CTAS 得到精确 numeric。
+    - `test/runtime_verify_column_store_118.sql` PASS，覆盖 1.17 → 1.18 升级、register/unregister、跨会话生效、拒绝非 iceberg 表和镜像、ADD COLUMN 改写、镜像不改写、同步表跨升级增量同步。
+    - `test/runtime_verify_gucs.sql`（9 个 GUC，含两个新 GUC 为 USERSET、默认 on）、enable_duckdb_features（3 个阶段）、crash_window，都在批准的 ALTER SYSTEM、重启和故意崩溃之后跑过，全部 PASS。
+    - 1.18 新库上全部 exit 0，报错都在预期内：16 个运行时回归脚本；doc_alignment、doc_feature_check、doc_g2_g3、force_sync_async_commit、force_sync_page_boundary、rebuild_sync_multi、task_result_cleanup、ddl_add_column_default；runtime_verify_b_items、b6_b7_default_lag、b9_b5、b9_small_batch、n7、n7_boundary。
+    - `lake_sync.batch_size = 100`（本地临时设置，测完 RESET 并 reload，auto.conf 已复原）：b9_small_batch 两次 `force_sync(max_rounds=1)` 都报 `force_sync stopped after 1 rounds`（镜像分别 3333/5000 和 5000/5000），不再返回 `t`；n7 没有新的报错。
+    - 容量测试见 G1。
+    - 远端 PG 18.3：1.18 尚未安装，安装后补记。
   - 未对齐：镜像表仍是 iceberg 外表，`mirror_storage = 'duckdb'` 只写进 `mirror_storage_type` 这一列（见 C5）。
 
 ---

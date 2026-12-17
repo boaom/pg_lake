@@ -20,12 +20,18 @@
 - 云厂商镜像存储是 DuckDB 原生文件(`mirror_storage_type = duckdb`);pg_lake 的存储是 Iceberg/Parquet(对象存储或本地文件)。镜像表实现为 `*_duckdb_sync` 的 pg_lake Iceberg 表。
 - 云厂商 `USING duckdb` 列存表 在 pg_lake 里对应 `USING iceberg`。1.15 起 `src/ddl_hook.c` 把 `CREATE TABLE ... USING duckdb` 和 `CREATE TABLE ... USING duckdb AS SELECT` 改写成 `USING iceberg`,所以文档的写法可以直接用。pg_lake_sync 最后加载,它的 ProcessUtility 钩子先于 pg_lake_table 的钩子执行。仍有差异,都由 pg_lake_table 决定:
   - `ALTER COLUMN ... TYPE` 只支持 Iceberg 的类型提升:int2 → int4 → int8、float4 → float8,以及 scale 不变时加大 numeric 精度。其他改法都报错;
-  - 不带精度的 `numeric` 存成 double precision;
-  - `char(n)` 值带尾部空格存储,DuckDB 把它当作 VARCHAR 比较。
+  - 不带精度的 `numeric` 原来存成 double precision。1.18 起,USING duckdb 表的这类列建成 `numeric(P,S)`,P、S 取 `pg_lake_table.unbounded_numeric_default_precision` / `_scale`(默认 38、9),`lake_sync.column_store_exact_numeric = off` 时恢复原行为;
+  - `char(n)` 值原来带尾部空格存储,DuckDB 把它当作 VARCHAR 比较,下推后 `WHERE c = 'xy'` 匹配 0 行。1.18 起,USING duckdb 表的 `char(n)` 建成 `varchar(n)`,`lake_sync.column_store_char_as_varchar = off` 时保留 `char(n)`。
+- 1.18 的类型改写(`src/ddl_hook.c` 的 `column_store_utility_handler`):
+  - 挂在 pg_lake 的 utility 处理链上(`RegisterUtilityStatementHandler`),不在 ProcessUtility 钩子里改。pg_lake 把显式列、`LIKE`(展开后)和 CTAS(按目标列表)都转成 `CREATE FOREIGN TABLE ... SERVER pg_lake_iceberg`,再走一遍处理链。pg_lake_sync 最后加载、最后注册,所以它的处理器最先执行,能在 pg_lake 把 numeric 转成 double 之前改 ColumnDef。
+  - 只改当前 USING duckdb 语句要建的那张表:ProcessUtility 钩子改写访问方法时记下 RangeVar(`CreatingColumnStore`),语句结束时恢复,(子)事务回滚时清空。`ALTER TABLE ... ADD COLUMN` 只对 `column_store_tables` 里登记的表改写。
+  - 数组同样改写;domain、USING iceberg 表、同步镜像和已有列不变。CTAS 插入数据时走赋值转换:numeric 按 scale 四舍五入、超出精度报 overflow,char 转 varchar 去掉尾部空格。
+  - 处理器总是返回 false,pg_lake 自己的处理器照常执行。
+- 1.18 的登记函数:`lake_sync.register_column_store(regclass)` / `unregister_column_store(regclass)` 给 1.17 之前建的列存表补登记或取消登记。之后调用 C 函数 `column_store_invalidate` 发 relcache 失效,各会话的 router 缓存会立即重读,不用等 TTL。
 - 1.17 起,UPDATE / DELETE 列存表要求整条下推(文档 Q3)。
   - 检查(`src/router.c` 的 planner 钩子):用 pg_lake_table 导出的 `CollectNotShippableObjects` 收集不能下推的对象,包括 heap 表、DuckDB 没有的函数和操作符、混用查询引擎;再加上 `WITH` 里的数据修改语句。出现任何一项就报 `require full query pushdown`。SQL 语法类原因不算,因为普通 DELETE 也会报 "Empty target list"。
   - 范围:只检查登记在 `lake_sync.column_store_tables` 里的表。`src/ddl_hook.c` 在 USING duckdb 建表之后登记,在 DROP / DROP OWNED 之后清理。清理不能放在 `sql_drop` 里,因为这个事件触发器不报告 pg_lake 外表。
-  - 1.17 之前建的列存表没有登记,保持 pg_lake 原来的行为。
+  - 1.17 之前建的列存表没有登记,保持 pg_lake 原来的行为;1.18 起可用 `lake_sync.register_column_store` 补登记。
 - 需要 `pgduck_server` 与 `pg_lake_iceberg.default_location_prefix`(可用本地路径或 MinIO 代替 S3)。
 
 ## 3. 扩展结构
@@ -54,6 +60,8 @@ pg_lake_sync/
 1.16 新增:`lake_sync.publication_publish_gencols(pub)`,PG 18 及以上给本扩展的发布设 `publish_generated_columns = stored`;`pool_prepare` 改为在 PG 18 及以上带这个选项建共享发布。
 
 1.17 新增:`lake_sync.column_store_tables(relid, created_at)`,PUBLIC 只读;`lake_sync.on_sql_drop()` 改为 SECURITY DEFINER。1.9 起,非超级用户 DROP TABLE 会报 `permission denied for table pending_creates`。
+
+1.18 新增:`lake_sync.register_column_store(regclass)`、`lake_sync.unregister_column_store(regclass)`(返回 boolean,未授予 PUBLIC)、内部函数 `lake_sync.column_store_invalidate(oid)`;GUC `lake_sync.column_store_exact_numeric`、`lake_sync.column_store_char_as_varchar`(USERSET,默认 on,由库定义,不依赖 schema 版本)。
 
 ## 5. 同步引擎
 
