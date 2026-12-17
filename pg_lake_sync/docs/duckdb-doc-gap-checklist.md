@@ -79,7 +79,12 @@
       - 升级前建的列存表行为不变，升级后新建的会登记并检查。
       - 同步表跨升级继续同步，heap = 镜像。
     - 其余运行时脚本对 1.17 库回归通过：column_mapping、nopk_replica_full、routing_*、typmod_incremental、slot_pool、gencols_upgrade、pool_upgrade（1.14 起步）、drop_owned、drop_extension、create_extension_cascade、concurrent_create_sync、slot_busy_drop。
-    - 未验证：Linux 构建（多链接 pg_lake_table）和远端 PG 18.3。
+    - 远端 PG 18.3（2026-12-17，经批准安装 1.17 并重启）：
+      - Linux 构建没有编译警告，库链接 pg_lake_engine 和 pg_lake_table。
+      - 16 个运行时脚本都在临时库里通过：using_duckdb（先执行 `CREATE EXTENSION pg_lake CASCADE`，第 1~10 段 ok 列都是 t，6 条 full pushdown 报错）、column_store_upgrade、column_mapping、nopk_replica_full、routing_*、typmod_incremental、slot_pool、gencols_upgrade、pool_upgrade（1.14 起步）、drop_owned、drop_extension、create_extension_cascade、concurrent_create_sync、slot_busy_drop。
+      - `pglake_test` 仍是 1.16，`demo` 为 ACTIVE。重启后日志里没有新的 ERROR 或崩溃。
+    - `lake_sync.batch_size = 100`（本地临时设置，测完恢复为 10000）：b9_small_batch 和 n7 跑了两遍，都通过，追平后 heap 和镜像都是 5000 行，没有缺行或重复行。
+    - 未验证：gucs、enable_duckdb_features、crash_window 要改服务器设置或重启，没对 1.17 重跑。
   - 未对齐：镜像表仍是 iceberg 外表，`mirror_storage = 'duckdb'` 只写进 `mirror_storage_type` 这一列（见 C5）。
 
 ---
