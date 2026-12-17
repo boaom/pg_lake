@@ -342,6 +342,24 @@ add_column_stmts(Oid heap, Oid mirror, List *addCols)
  * pre-commit (not transactional), so ROLLBACK and ROLLBACK TO SAVEPOINT keep
  * both.
  */
+/*
+ * A pool member's replication_slot_name / publication_name is the shared slot
+ * and publication, which slot_pool lists too: note each name once, or the
+ * pre-commit drop would wait for (and warn about) a busy slot twice.
+ */
+static List *
+append_unique_name(List *names, const char *name)
+{
+	ListCell   *lc;
+
+	foreach(lc, names)
+	{
+		if (strcmp((const char *) lfirst(lc), name) == 0)
+			return names;
+	}
+	return lappend(names, pstrdup(name));
+}
+
 static void
 collect_sync_objects(List **slots, List **pubs)
 {
@@ -365,9 +383,9 @@ collect_sync_objects(List **slots, List **pubs)
 			MemoryContext old = MemoryContextSwitchTo(outer);
 
 			if (slot != NULL)
-				*slots = lappend(*slots, pstrdup(slot));
+				*slots = append_unique_name(*slots, slot);
 			if (pub != NULL)
-				*pubs = lappend(*pubs, pstrdup(pub));
+				*pubs = append_unique_name(*pubs, pub);
 			MemoryContextSwitchTo(old);
 		}
 	}
@@ -387,9 +405,9 @@ collect_sync_objects(List **slots, List **pubs)
 			MemoryContext old = MemoryContextSwitchTo(outer);
 
 			if (slot != NULL)
-				*slots = lappend(*slots, pstrdup(slot));
+				*slots = append_unique_name(*slots, slot);
 			if (pub != NULL)
-				*pubs = lappend(*pubs, pstrdup(pub));
+				*pubs = append_unique_name(*pubs, pub);
 			MemoryContextSwitchTo(old);
 		}
 	}

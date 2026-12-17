@@ -48,6 +48,13 @@ pgduck_server) and on PostgreSQL 18.3 (Linux, S3); see `test/runtime_verify_*.sq
    boolean (`SELECT`); it runs `force_sync_proc` in the task worker. Since 1.13 it raises an
    error when `max_rounds` is reached before all changes are confirmed applied.
 7. `reset_sync` runs in a short-lived task worker (since 1.7); its NOTICEs reach the caller since 1.14.
+   The task worker (create, reset, force) runs as the calling role. If that role cannot log in
+   (NOLOGIN), the worker logs in as the session user, or else the authenticated user, and then
+   runs `SET ROLE` to the calling role. Before this fix, the task failed with
+   `role ... is not permitted to log in`. pg_hba must allow the login role over the local socket.
+   On PostgreSQL 16, pg_lake's attached workers still refuse a NOLOGIN current role, so mirror
+   writes fail there. This is a pg_lake limit; PostgreSQL 17 and later are not affected.
+   See `test/runtime_verify_drop_owned.sql`.
 8. (1.14) `rebuild_sync_tables(storage)` is asynchronous, as in the DuckDB doc: each mirror is set to
    INITIALIZING, queued in `lake_sync.pending_resets`, and the sync worker is woken; the call returns
    `rows_imported = 0` and `ok: invalidated, bgworker signaled`. The worker rebuilds the mirror with the
@@ -72,7 +79,10 @@ pgduck_server) and on PostgreSQL 18.3 (Linux, S3); see `test/runtime_verify_*.sq
    refused. A slot still in use after 5 s is left in place with a WARNING (drop it with
    `pg_drop_replication_slot`). Dropping only pg_lake_sync leaves the `<t>_duckdb_sync` mirrors in
    place; the cascade from pg_lake_engine drops them. See `test/runtime_verify_drop_extension.sql`
-   (destructive: run it only in a scratch database). `DROP OWNED` takes the same path but is not tested.
+   (destructive: run it only in a scratch database). `DROP OWNED` takes the same path; see
+   `test/runtime_verify_drop_owned.sql`. A pool member records the shared slot as its own slot, so
+   before the fix a busy shared slot was waited for twice (10 s, two WARNINGs). Each name is now
+   noted once. See `test/runtime_verify_slot_busy_drop.sql`.
 12. (1.15) Shared replication slot pool, as in the DuckDB doc. Each database has one slot and one
    publication, `sync_pool_slot_<dboid>_0` / `sync_pool_pub_<dboid>_0` (`publish_via_partition_root`),
    recorded in `lake_sync.slot_pool`. `create_sync` adds the table to the shared publication.
@@ -120,8 +130,8 @@ pgduck_server) and on PostgreSQL 18.3 (Linux, S3); see `test/runtime_verify_*.sq
 
    `pg_lake_table.*` is a reserved prefix. Reservation only blocks undefined placeholders, so
    pg_lake_sync can define these. A future pg_lake_table that defines the same names would
-   conflict. See `test/runtime_verify_gucs.sql`; the restart-only setting is checked manually
-   (steps at the end of that file).
+   conflict. See `test/runtime_verify_gucs.sql`. The restart-only setting is checked by
+   `test/runtime_verify_enable_duckdb_features.sql`, which runs in three phases with a restart between them.
 16. (1.15) `CREATE EXTENSION pg_lake CASCADE` also installs pg_lake_sync in the same transaction
    (`NOTICE: installing required extension "pg_lake_sync"`). A plain `CREATE EXTENSION pg_lake`
    without CASCADE does not, so a pg_dump restore is unaffected. `DROP EXTENSION pg_lake_engine

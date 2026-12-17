@@ -25,7 +25,9 @@
     - `test/runtime_verify_slot_pool.sql`（`pls_d1`，1.14 → 1.15 升级后）8 段全部通过：22 张表只占 1 个槽、1 个 publication；暂停表的变更进 spool，其它表照常 apply，`resume_sync` 后重放完 spool 为 0；`force_sync` 一张表后，它读到的其它表的变更随后由 worker apply；`reset_sync` 的 NOTICE 与文档一致；ERROR 表的变更保存在 spool，`reset_sync` 恢复；`drop_sync` / `DROP TABLE` 后仍只有 1 个槽，其余表照常同步；分区表（含跨分区 UPDATE）。结束时 `confirmed_flush_lsn = consumed_lsn`，spool 为 0，服务端日志无新 ERROR/WARNING。
     - `test/runtime_verify_pool_upgrade.sql`（新库 `pls_up14`：装 1.14，建旧式每表槽同步，升级到 1.15，`reset_sync` 迁移）通过：旧槽和旧 publication 已删，迁移后增量同步正常。
     - 已有回归（`runtime_verify_nopk_replica_full`、`concurrent_create_sync`、`column_mapping`、`rebuild_sync_multi`、`drop_extension`）在新的 1.15 库上重跑全部通过。`drop_extension` 的计数改为同时统计 `sync_pool_*`。
-  - 未验证 / 差异：每个库只用一个池槽（`_0`），不会按表数扩成多个；没做「预留 10~16 个槽」的容量压测；没测 worker 在 spool 提交后、推进槽之前崩溃的情况（按设计重读后是幂等的）。
+  - 未验证 / 差异：每个库只用一个池槽（`_0`），不会按表数扩成多个；没做「预留 10~16 个槽」的容量压测。
+  - 崩溃窗口（2026-12-17）：`test/runtime_verify_crash_window.sql` 分两阶段运行。第 1 阶段持有池锁，不让 worker 推进槽，对池成员 `cw_a` 执行 `apply_changes`（只跑一轮，不推进槽）。这时 `consumed_lsn` 是 0/518AD7D0，大于槽的 0/518A5700，`cw_b` 有 100 条变更在 spool 里。然后 `kill -9` 自己的后端，服务器进入崩溃恢复。第 2 阶段先确认恢复确实发生（UNLOGGED 标记表为空），且 `consumed_lsn` 没有回退。worker 重读同一批后，两张表都是 0/0，spool 为空，槽推进到不低于崩溃前的 `consumed_lsn`，后续增量也是 0/0。本地 PG 16.15 PASS。远端 PG 18.3（经批准，临时库）也 PASS：崩溃前槽 0/24B54748 落后于 `consumed_lsn` 0/24B5C7B0，`cw_b` 有 100 条变更在 spool 里；崩溃恢复后两张表都是 0/0，spool 为空，`demo` 仍是 ACTIVE，100000/100000，双向 0/0。
+  - 远端第一次没跑通，问题出在测试脚本，不在产品。远端 `postgresql.conf` 设了 `synchronous_commit = off`。普通的 `apply_changes` 只读已经落盘的 WAL，刚提交的变更还在 WAL 缓冲区里，所以这一轮什么都没读到。`force_sync` 走的 `apply_changes_ex` 会先刷 WAL（`src/pg_lake_sync.c` 约 1373 行），不受影响。另外，测试会话最后几次异步提交在 `kill -9` 时丢失，`cw_state` 表也跟着没了，这是异步提交的正常行为。脚本现在改用 `apply_changes_ex` 跑那一轮（同样不推进槽），并在会话里设 `SET synchronous_commit = on`（只作用于本会话）。
 
 - [x] **G2 `pg_catalog.sync_status` 视图**（已在 1.12 补上，提交 c6fb113）
   - 文档：监控 SQL、Q1、Q2、`pause_sync` / `resume_sync` 示例都用 `pg_catalog.sync_status`。
@@ -165,7 +167,7 @@
   - C：`auto_routing = off`，走 heap
 - [x] **C11 `pg_lake_engine.enable_duckdb_features = off`** 时，路由到 mirror 的查询退回普通 `Foreign Scan`
   - 已补（1.15，`src/pg_lake_sync.c`）：pg_lake_sync 定义了这个 GUC，默认 on，context postmaster。设成 off 并重启后，`_PG_init` 把 `pg_lake_table.enable_full_query_pushdown` 强制设为 off。路由到镜像的同步表和 `USING duckdb` 表都退回 `Foreign Scan`，行数正确。改回 on 并重启后，两者都回到 `Custom Scan (Query Pushdown)`，`postgresql.auto.conf` 恢复原样。
-  - 验证：本地 PG 16.15 上手工探测。这项要重启服务器，所以没放进自动脚本，步骤写在 `test/runtime_verify_gucs.sql` 末尾。下面两条是实现之前的记录。
+  - 验证：`test/runtime_verify_enable_duckdb_features.sql` 分三个阶段（`-v phase=setup|off|on`），阶段之间执行 `ALTER SYSTEM` 并重启。每个阶段都检查同步表和 `USING duckdb` 表的计划是否下推，并核对结果。2026-12-17 本地 PG 16.15 三个阶段都 PASS：off 时 `enable_full_query_pushdown` 被强制为 off，两张表都不下推，结果正确；`ALTER SYSTEM RESET` 并重启后恢复下推，`postgresql.auto.conf` 恢复原样。远端 PG 18.3（经批准，临时库，两次重启）三个阶段也都 PASS，`postgresql.auto.conf` 前后一致，`demo` 仍是 ACTIVE。下面两条是实现之前的记录。
   - **缺口（2026-12-16，不符合）：** 当前版本里没有这个 GUC。`SHOW` 报 `unrecognized configuration parameter`，SET 之后 `pg_settings` 里也查不到。`SET` 不报错，计划不变，仍是 `Custom Scan (Query Pushdown)`，所以这个开关目前没有任何效果。需要决定是补上这个 GUC，还是从文档里删掉。
   - 替代方案（2026-12-16，`pls_d1`，见 C14 实际效果）：文档描述的“退回普通 `Foreign Scan`”可以用现有的 `SET pg_lake_table.enable_full_query_pushdown = off` 得到。计划变为 `Foreign Scan`（`Relations: Aggregate on (<t>_duckdb_sync)`，`Engine: DuckDB`），结果与 heap 一致。文档可以改用这个 GUC；`enable_duckdb_features` 本身仍不存在，本项保持未勾选。
 - [x] **C12 `routing_debug` 日志链路**（`client_min_messages = DEBUG1`）：
@@ -233,7 +235,7 @@
     - 修复：ProcessUtility 钩子在 `DROP EXTENSION`、`DROP SCHEMA`、`DROP OWNED` 执行前记下 `sync_tables` 里的复制槽和 publication；执行后若 pg_lake_sync 已不存在，立即删除 publication（事务性），复制槽在 pre-commit 时删除（非事务性），所以 `ROLLBACK` 和 `ROLLBACK TO SAVEPOINT` 都会保留两者。复制槽仍被占用时最多等 5 s，之后打 WARNING 而不阻塞；`PREPARE TRANSACTION` 会被拒绝。
     - 修复后验证（库 `c18`）：`BEGIN; DROP EXTENSION pg_lake_engine CASCADE; ROLLBACK` 后 1 个复制槽、1 个 publication、扩展仍在，继续同步 21/21；`SAVEPOINT` + `DROP EXTENSION pg_lake_sync` + `ROLLBACK TO SAVEPOINT` + `COMMIT` 后同样保留，22/22；直接 `DROP EXTENSION pg_lake_engine CASCADE` 后 0 个复制槽、0 个 publication；重新安装后可再次 `create_sync`，22/22；单独 `DROP EXTENSION pg_lake_sync` 后也是 0/0，但镜像外表 `<t>_duckdb_sync` 保留（不属于扩展成员，需要手动删除）。日志无新的 ERROR/WARNING。
     - 回归测试：`test/runtime_verify_drop_extension.sql`（会删除并重装 pg_lake 系列扩展，只能在临时库运行），覆盖 ROLLBACK、ROLLBACK TO SAVEPOINT、级联卸载、重装后再同步、单独卸载 pg_lake_sync。在 `c18` 上连续运行两次，均 exit 0、PASS，运行后 0 个复制槽、0 个 publication，日志无新的 ERROR/WARNING。
-    - 另测 `DROP SCHEMA lake_sync CASCADE`（有 1 张同步表）：卸载后 0 个复制槽、0 个 publication，重新 `CREATE EXTENSION pg_lake_sync` 正常。未测：`DROP OWNED`、复制槽被占用 5 s 后打 WARNING 的分支。
+    - 另测 `DROP SCHEMA lake_sync CASCADE`（有 1 张同步表）：卸载后 0 个复制槽、0 个 publication，重新 `CREATE EXTENSION pg_lake_sync` 正常。`DROP OWNED` 和复制槽被占用 5 s 后打 WARNING 的分支已于 2026-12-17 补测，过程中修了两个问题，见 C26、C27。
     - 已补（1.15，`src/ddl_hook.c`）：`CREATE EXTENSION pg_lake CASCADE` 执行成功后，如果 pg_lake_sync 还没装，钩子在同一个事务里执行 `CREATE EXTENSION IF NOT EXISTS pg_lake_sync`，并打印 `NOTICE:  installing required extension "pg_lake_sync"`，与文档输出的最后一行一致。只在带 CASCADE 时这样做；pg_dump 恢复时逐个建扩展、不带 CASCADE，不受影响。
     - 验证：`test/runtime_verify_create_extension_cascade.sql` 在空库上 exit 0。覆盖：
       - ROLLBACK 后不留下任何扩展；
@@ -281,7 +283,7 @@
     等值、`IN`、`<>`、GROUP BY 和带 `COLLATE "C"` 的排序或比较照常路由。必须检查整条语句，因为外层 ORDER BY 会和被路由的子查询一起下推。
   - 验证：`test/runtime_verify_routing_collation_numeric.sql` 在新库上 exit 0。29 条查询的路由决策都符合预期，路由开和关的结果一致；增量 UPDATE、DELETE、INSERT 之后再比较一遍，结果相同。
   - 代价：非 C 排序规则的库里，按文本排序或做范围过滤的查询不再加速。写 `COLLATE "C"` 可以继续加速，结果按字节序。
-  - 未验证：排序规则为 C 的库。测试在这种库里不检查路由决策，只比较结果。
+  - 排序规则为 C 的库（2026-12-17）：用 `CREATE DATABASE ... TEMPLATE template0 LOCALE 'C' ENCODING 'UTF8'` 建库（`datcollate = C`，provider `c`）。同一测试在本地 PG 16.15 和远端 PG 18.3 上都 exit 0，结果一致；远端走的是 PG 18 的 `collate_is_c` 分支。测试在这种库里不检查路由决策，只比较结果。
 
 - [x] **C24 路由：镜像上类型不同的列（numeric 转成 double）**（用户的 b_items B6 发现，已修复）
   - 现象（2026-12-17，本地 PG 16.15）：pg_lake 把不带精度的 `numeric` 和精度大的 `numeric(40,10)` 存成 double precision。路由后返回的是舍入值（`1.1234567890123457`、`123456789012345680000000000000`），heap 是原值。`numeric(10,2)` 在镜像上仍是 `numeric(10,2)`。哪个精度开始转成 double 由 pg_lake 决定，未核实阈值。
@@ -303,8 +305,21 @@
     - 远端 `pglake_test` 1.15 → 1.16：旧单表发布 `lake_sync_pub_26647` 的 `pubgencols` 变为 `s`，`demo` 100000/100000，0/0，`force_sync` 返回 true。
     - 远端 PG 18.3，改名回退：有主键表 `rg_pk` 和无主键表 `rg_np` 都带 STORED 生成列。`pause_sync` 后写入 INSERT/UPDATE/DELETE，再 `RENAME COLUMN b TO c`，改名后继续写，然后 `resume_sync` 加 `force_sync`。回放的是改名前的 Relation 消息（带生成列），走改名回退的按位置匹配。两张表双向 `EXCEPT ALL` 都是 0/0，均为 ACTIVE，无崩溃（临时库）。
     - 回归脚本 `test/runtime_verify_gencols_upgrade.sql`（在没有装 pg_lake_sync 的临时库运行）：先装 1.15，在 PG 18 上确认 UPDATE 报错；升级到 1.16 后确认 `pubgencols` 由 `n` 变为 `s`，并检查升级前积压的变更和升级后的增量；删掉共享发布的选项后再 `create_sync`，确认选项补回；最后覆盖改名前变更的回放。本地 PG 16.15 跳过 PG 18 专属检查后 PASS；远端 PG 18.3 所有检查都执行，PASS。
-    - 整套回归：本地 PG 16.15 26 个脚本 exit 0；远端 PG 18.3 第 1 组 15 个脚本 exit 0（`gucs` 改服务器级设置，远端跳过）。
-  - 未验证：升级角色不是发布属主时的 WARNING 分支。
+    - 整套回归：本地 PG 16.15 26 个脚本 exit 0；远端 PG 18.3 第 1 组 15 个脚本 exit 0（`gucs` 改服务器级设置，当时远端跳过；2026-12-17 经批准在远端临时库补跑，exit 0，所有 ok 列为 true，设置已复原）。
+  - 非属主 WARNING 分支（2026-12-17）：`runtime_verify_gencols_upgrade.sql` 第 5 段只在 PG 18 及以上运行。它用 NOLOGIN 角色 `gu_not_owner` 对别人的发布 `gu_other_pub` 调用 `publication_publish_gencols`。远端 PG 18.3 输出 `WARNING: lake_sync: cannot set publish_generated_columns on publication gu_other_pub: must be owner of publication gu_other_pub` 和 HINT，`pubgencols` 仍是 `n`，PASS。本地 PG 16 跳过这一段。升级本身走不到这个分支：`ALTER EXTENSION ... UPDATE` 需要超级用户，而超级用户不受发布属主的限制。只有非超级用户调用 `create_sync` / `pool_prepare`，或直接调用这个函数时，才会出现这个 WARNING。
+
+- [x] **C26 调用角色是 NOLOGIN 时 task worker 起不来**（补 `DROP OWNED` 测试时发现，已修复）
+  - 现象（2026-12-17，本地 PG 16.15）：扩展属主是 NOLOGIN 角色 `do_owner`。以这个角色执行 `create_sync`，报 `lake_sync task finished without a result (worker crashed?)`，服务器日志里是 `FATAL: role "do_owner" is not permitted to log in`。
+  - 原因：task worker（create、reset、force）用 `BackgroundWorkerInitializeConnectionByOid` 以调用角色登录，然后经 libpq 连回本库。NOLOGIN 角色这两步都通不过。
+  - 修复（`src/task.c`）：`TaskPayload` 增加 `loginid`。调用角色能登录时，行为不变。不能登录时，worker 改用会话用户登录；会话用户也不能登录时，用认证用户。连上之后单独执行一次 `SET ROLE <调用角色>`，任务仍以调用角色运行。所有调用点（`pg_lake_sync_run_task`，以及 `ddl_hook.c` 里排队执行的 create / reset）都在事务里，可以查系统缓存。pg_hba 的要求现在针对登录角色。
+  - pg_lake 的限制（本仓库改不了）：PG 17 以前，`pg_extension_base/src/attached_worker.c` 拒绝以 NOLOGIN 角色启动 attached worker（`failed to start a background worker as role %s because it has NOLOGIN`），而镜像写入走的是 `extension_base.run_attached`。所以在 PG 16 上，当前角色是 NOLOGIN 时仍然写不了镜像。测试在 PG 17 以前改用 LOGIN 属主。
+  - 验证：本地 PG 16.15 上 `test/runtime_verify_drop_owned.sql`（LOGIN 属主）PASS：`BEGIN; DROP OWNED BY do_owner; ROLLBACK` 后扩展、槽和发布都保留，同步照常（0/0）；提交后扩展、槽和发布全部删除。远端 PG 18.3 装上新的 .so 并重启后，用 NOLOGIN 属主跑同一测试也 PASS，走的是登录角色回退加 `SET ROLE` 的路径。
+
+- [x] **C27 卸载时被占用的共享槽要等两轮**（补槽被占用的测试时发现，已修复）
+  - 现象（2026-12-17，本地 PG 16.15）：`pg_recvlogical` 占住共享槽时执行 `DROP EXTENSION pg_lake_sync`，等了 10 秒，同一个槽的 WARNING 出现了两次。
+  - 原因：池成员在 `sync_tables.replication_slot_name` / `publication_name` 里记的就是共享槽和共享发布。`collect_sync_objects` 读完 `sync_tables` 又读一遍 `slot_pool`，同一个名字被登记两次。发布的第二次删除被 `DROP PUBLICATION IF EXISTS` 吞掉了，所以只有槽表现出问题。
+  - 修复（`src/ddl_hook.c`）：新增 `append_unique_name`，每个槽名和发布名只登记一次。
+  - 验证：`test/runtime_verify_slot_busy_drop.sql` 先持有池锁，让 worker 不碰共享槽，再用 `pg_recvlogical --no-loop` 占住共享槽，然后执行 `DROP EXTENSION pg_lake_sync`。检查四点：等待时间在 4.5～8 秒之间，发布已删，槽保留且仍是 active，停掉 `pg_recvlogical` 后能手工删掉槽、本库不剩任何槽。修复后在本地 PG 16.15 上等了 5 秒，WARNING 和 HINT 各出现一次，PASS；`runtime_verify_drop_owned.sql` 重跑也 PASS。远端 PG 18.3 用新的 .so 跑，同样等了 5 秒，WARNING 只出现一次，PASS。
 
 ---
 
@@ -343,4 +358,5 @@
 - 远端日志里有大量 `pg_lake_iceberg: object store catalog export failed: ... object_store_catalog_location_prefix is not set`（约 4437 条），和同步功能无关，但会让日志变大。
 - `demo` 的复制槽 `lake_sync_26647` 曾显示 `active = f`。2026-12-17 远端重启并升级到 1.16 后为 `active = t`，`active_pid` 是同步 worker（`backend_type = pg base extension worker`，`application_name = pg_lake_sync worker`）。worker 每轮读完槽就释放，所以两轮之间看到 `f` 是正常的。2026-12-17 经批准执行 `reset_sync('demo')`：`demo` 迁到共享槽 `sync_pool_slot_16452_0` / `sync_pool_pub_16452_0`（`pubgencols = s`），旧槽 `lake_sync_26647` 和旧发布已删除，`slot_pool` 有一行，`change_spool` 为空；之后 ACTIVE，`force_sync` 返回 true，100000/100000，双向 `EXCEPT ALL` 0/0，服务器日志无新的 ERROR 或崩溃。
 - 段首页长页头（`page offset 40`）分支还没有真正跑到。
-- 1.13–1.16 的改动提交在本地分支 `pg_lake_sync-1.16-duckdb-doc-alignment`，尚未推送。
+- 远端 `postgresql.conf` 第 10 行设了 `synchronous_commit = off`，本地是默认的 on。服务器崩溃时，最近约 200 ms 内的提交会丢失，heap 和同步元数据一起回退，所以结果仍然一致。`force_sync` 会先刷 WAL，返回时镜像已经包含调用前提交的变更。worker 的普通轮次要等 walwriter 把 WAL 落盘才读得到，所以会多一点延迟。
+- 1.13–1.16 的改动在分支 `pg_lake_sync-1.16-duckdb-doc-alignment`（提交 77cf8ee），已推送到 GitHub，PR 还没建。C26、C27 的修复和补测脚本放在同一分支的后续提交里。

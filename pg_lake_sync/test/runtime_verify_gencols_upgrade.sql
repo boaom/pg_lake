@@ -14,6 +14,10 @@
 --  * changes decoded before RENAME COLUMN (held back with pause_sync) carry the
 --    generated column on PostgreSQL 18: apply matches the other columns by
 --    position and still computes the generated one.
+--  * a role that does not own a publication (create_sync run by a non-superuser)
+--    gets a WARNING from publication_publish_gencols, not an error, and the
+--    publication is left as it is. ALTER EXTENSION ... UPDATE needs a superuser,
+--    so the upgrade itself never takes this branch.
 --
 -- Run in an empty scratch database where pg_lake_sync is not installed yet,
 -- with a working Iceberg location (pg_lake_iceberg.default_location_prefix),
@@ -166,5 +170,37 @@ SELECT lake_sync.resume_sync('gu_np');
 SELECT lake_sync.force_sync('gu_pk') AS forced_pk, lake_sync.force_sync('gu_np') AS forced_np;
 SELECT pg_temp.assert_same('gu_pk', 'rename: PK + generated column');
 SELECT pg_temp.assert_same('gu_np', 'rename: no PK + generated column');
+
+\echo '=== 5. a role that does not own the publication gets a WARNING, not an error'
+SELECT pg_temp.pg18() AS is_pg18 \gset
+\if :is_pg18
+DROP PUBLICATION IF EXISTS gu_other_pub;
+DO $$ BEGIN
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'gu_not_owner') THEN
+        REVOKE ALL ON SCHEMA lake_sync FROM gu_not_owner;
+        REVOKE ALL ON FUNCTION lake_sync.publication_publish_gencols(text) FROM gu_not_owner;
+        DROP ROLE gu_not_owner;
+    END IF;
+END $$;
+CREATE ROLE gu_not_owner NOLOGIN;
+GRANT USAGE ON SCHEMA lake_sync TO gu_not_owner;
+GRANT EXECUTE ON FUNCTION lake_sync.publication_publish_gencols(text) TO gu_not_owner;
+CREATE PUBLICATION gu_other_pub WITH (publish_generated_columns = none);
+SET ROLE gu_not_owner;
+SELECT lake_sync.publication_publish_gencols('gu_other_pub');
+RESET ROLE;
+DO $$ BEGIN
+    IF pg_temp.gencols('gu_other_pub') IS DISTINCT FROM 'n' THEN
+        RAISE EXCEPTION 'non-owner: publication gu_other_pub was changed (pubgencols %)', pg_temp.gencols('gu_other_pub');
+    END IF;
+    RAISE NOTICE 'non-owner: no error, publication left unchanged (pubgencols = n)';
+END $$;
+DROP PUBLICATION gu_other_pub;
+REVOKE ALL ON FUNCTION lake_sync.publication_publish_gencols(text) FROM gu_not_owner;
+REVOKE ALL ON SCHEMA lake_sync FROM gu_not_owner;
+DROP ROLE gu_not_owner;
+\else
+\echo 'non-owner publication check: skipped before PostgreSQL 18'
+\endif
 
 \echo 'runtime_verify_gencols_upgrade: PASS'

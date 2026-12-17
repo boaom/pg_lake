@@ -20,15 +20,23 @@
  * the procedure raised in the worker's session; the caller re-raises them, so
  * e.g. reset_sync's "Sync reset completed ..." reaches the client.
  *
- * Requirement: local socket connections for the calling role must not need a
- * password (trust / peer), see pg_hba.conf.
+ * The task runs as the calling role (GetUserId()). A role that cannot log in
+ * (a NOLOGIN role the caller switched to with SET ROLE, e.g. the owner of the
+ * extension) cannot open the worker's connections, so the worker then logs in
+ * as the session user (or the authenticated user) and switches to the calling
+ * role with SET ROLE before the CALL.
+ *
+ * Requirement: local socket connections for the role the worker logs in as
+ * must not need a password (trust / peer), see pg_hba.conf.
  *
  * The worker only sees committed data, so a table created in the caller's own
  * still-open transaction is not visible to it.
  */
 #include "postgres.h"
 
+#include "access/htup_details.h"
 #include "access/xact.h"
+#include "catalog/pg_authid.h"
 #include "catalog/pg_type.h"
 #include "commands/dbcommands.h"
 #include "executor/spi.h"
@@ -44,6 +52,7 @@
 #include "utils/builtins.h"
 #include "utils/memutils.h"
 #include "utils/snapmgr.h"
+#include "utils/syscache.h"
 
 #include "libpq-fe.h"
 
@@ -56,7 +65,8 @@ extern bool lake_sync_run_task(const char *op, Oid heap, const char *arg,
 typedef struct TaskPayload
 {
 	Oid			dboid;
-	Oid			userid;
+	Oid			userid;			/* the task runs as this role */
+	Oid			loginid;		/* and logs in as this one (userid unless NOLOGIN) */
 	Oid			heap;
 	int64		taskId;
 	char		op[16];
@@ -117,6 +127,7 @@ run_via_libpq(const TaskPayload *p, const char *sql, StringInfo notices)
 {
 	char	   *dbname;
 	char	   *username;
+	char	   *setrole = NULL;
 	char	   *host;
 	char		port[16];
 	const char *keys[6];
@@ -133,7 +144,10 @@ run_via_libpq(const TaskPayload *p, const char *sql, StringInfo notices)
 		if (d == NULL)
 			elog(ERROR, "lake_sync: database %u does not exist", p->dboid);
 		dbname = pstrdup(d);
-		username = pstrdup(GetUserNameFromId(p->userid, false));
+		username = pstrdup(GetUserNameFromId(p->loginid, false));
+		if (p->loginid != p->userid)
+			setrole = psprintf("SET ROLE %s",
+							   quote_identifier(GetUserNameFromId(p->userid, false)));
 		host = first_socket_dir();
 		MemoryContextSwitchTo(old);
 	}
@@ -158,6 +172,27 @@ run_via_libpq(const TaskPayload *p, const char *sql, StringInfo notices)
 	}
 
 	PQsetNoticeReceiver(conn, collect_notice, notices);
+
+	/*
+	 * On its own, not in front of the CALL: a multi-statement query runs in one
+	 * implicit transaction block, where the procedure could not COMMIT.
+	 */
+	if (setrole != NULL)
+	{
+		res = PQexec(conn, setrole);
+		if (PQresultStatus(res) != PGRES_COMMAND_OK)
+		{
+			const char *primary = PQresultErrorField(res, PG_DIAG_MESSAGE_PRIMARY);
+			char	   *m = pstrdup(primary ? primary : PQerrorMessage(conn));
+
+			PQclear(res);
+			PQfinish(conn);
+			elog(ERROR, "lake_sync: the task session (user \"%s\") cannot switch to the calling role: %s",
+				 username, m);
+		}
+		PQclear(res);
+	}
+
 	res = PQexec(conn, sql);
 	if (PQresultStatus(res) != PGRES_COMMAND_OK && PQresultStatus(res) != PGRES_TUPLES_OK)
 	{
@@ -188,7 +223,7 @@ lake_sync_task_main(Datum main_arg)
 	BackgroundWorkerUnblockSignals();
 
 	memcpy(&p, MyBgworkerEntry->bgw_extra, sizeof(p));
-	BackgroundWorkerInitializeConnectionByOid(p.dboid, p.userid, 0);
+	BackgroundWorkerInitializeConnectionByOid(p.dboid, p.loginid, 0);
 	ctx = CurrentMemoryContext;
 	{
 		MemoryContext old = MemoryContextSwitchTo(TopMemoryContext);
@@ -271,6 +306,37 @@ lake_sync_task_main(Datum main_arg)
 }
 
 /* ---- caller side -------------------------------------------------------- */
+
+static bool
+role_can_login(Oid roleid)
+{
+	HeapTuple	tup = SearchSysCache1(AUTHOID, ObjectIdGetDatum(roleid));
+	bool		canLogin = false;
+
+	if (HeapTupleIsValid(tup))
+	{
+		canLogin = ((Form_pg_authid) GETSTRUCT(tup))->rolcanlogin;
+		ReleaseSysCache(tup);
+	}
+	return canLogin;
+}
+
+/*
+ * The role the task worker logs in as: the calling role itself when it may log
+ * in, else the session user, else the authenticated user (who did log in). The
+ * worker switches to the calling role with SET ROLE afterwards, which the
+ * session user may do, since it switched to that role itself. Must be called
+ * inside a transaction (syscache).
+ */
+static Oid
+task_login_role(Oid userid)
+{
+	if (role_can_login(userid))
+		return userid;
+	if (role_can_login(GetSessionUserId()))
+		return GetSessionUserId();
+	return GetAuthenticatedUserId();
+}
 
 /* re-raise the notices a successful task collected in the worker's session */
 static void
@@ -383,6 +449,7 @@ lake_sync_run_task(const char *op, Oid heap, const char *arg, Oid userid, char *
 	memset(&payload, 0, sizeof(payload));
 	payload.dboid = MyDatabaseId;
 	payload.userid = userid;
+	payload.loginid = task_login_role(userid);
 	payload.heap = heap;
 	payload.taskId = ((int64) MyProcPid << 32) | (++TaskCounter & 0xFFFFFFFF);
 	strlcpy(payload.op, op, sizeof(payload.op));

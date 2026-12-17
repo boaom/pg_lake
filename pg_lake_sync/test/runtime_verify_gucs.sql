@@ -4,8 +4,8 @@
 --   pg_lake_table.enable_heap_filter_pushdown  (USERSET)  filtered queries stay on heap when off
 --   pg_lake.enabled                            (SIGHUP)   no routing and no apply when off
 --   pg_lake_engine.duckdb_replication          (SIGHUP)   no apply when off, catches up when on
--- pg_lake_engine.enable_duckdb_features is PGC_POSTMASTER and needs a restart; see the
--- manual steps at the end of this file.
+-- pg_lake_engine.enable_duckdb_features is PGC_POSTMASTER and needs a restart; it is checked
+-- by test/runtime_verify_enable_duckdb_features.sql (three phases, restart in between).
 -- Uses ALTER SYSTEM + pg_reload_conf(), so run as superuser on a test server:
 --   psql -X -d <db> -f test/runtime_verify_gucs.sql
 -- Every "ok" column must be true. The script resets every ALTER SYSTEM entry it sets.
@@ -95,8 +95,5 @@ SELECT lake_sync.drop_sync('gu_t'::regclass);
 DROP TABLE gu_t;
 \echo '=== done'
 
--- Manual check for pg_lake_engine.enable_duckdb_features (needs a restart):
---   ALTER SYSTEM SET pg_lake_engine.enable_duckdb_features = off;   -- then restart
---   SHOW pg_lake_table.enable_full_query_pushdown;                  -- expect off
---   EXPLAIN on a routed sync table and on a USING duckdb table      -- expect Foreign Scan
---   ALTER SYSTEM RESET pg_lake_engine.enable_duckdb_features;       -- then restart
+-- pg_lake_engine.enable_duckdb_features (needs a restart): see
+-- test/runtime_verify_enable_duckdb_features.sql.

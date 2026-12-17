@@ -62,7 +62,7 @@ pg_lake_sync/
      - ACTIVE 且拿到表锁的成员各自一个事务 apply:先重放 `change_spool`,再处理本轮消息。
      - 其余成员(含本轮 apply 失败的),本轮消息写进 `change_spool` 并更新 `spool_lsn`。
      - 然后记 `slot_pool.consumed_lsn`,提交后另起事务 `pg_replication_slot_advance`。
-     - 崩溃后重读同一批是幂等的:每张表按自己的 `last_sync_lsn` / `spool_lsn` 跳过已处理的事务。
+     - 崩溃后重读同一批是幂等的:每张表按自己的 `last_sync_lsn` / `spool_lsn` 跳过已处理的事务。见 `test/runtime_verify_crash_window.sql`(分两阶段,在写完 spool、推进槽之前用 kill -9 让服务器崩溃恢复)。
    - 对池成员调 `force_sync` / `apply_changes_ex`:在调用方事务里跑一轮,本表 apply,其它成员 spool,由 worker 稍后 apply。之后 `advance_slot` 把共享槽推进到 `consumed_lsn`。
    - worker 每轮先跑共享槽轮次,再按表处理仍在用自己槽的旧表。
    - 列对应(1.14):按 Relation 消息里的列名把元组字段对应到 heap 列。pgoutput 不发送已删列;PG 17 及以前也不发送生成列。
@@ -76,12 +76,12 @@ pg_lake_sync/
 5. 卸载清理(1.14,`src/ddl_hook.c`):`DROP EXTENSION pg_lake_engine CASCADE`、`DROP EXTENSION pg_lake_sync`、`DROP SCHEMA lake_sync CASCADE` 会连同 `sql_drop` 事件触发器和 `lake_sync` 函数一起删掉,原来复制槽和发布会残留。现在 ProcessUtility 钩子在执行 DROP 前以超级用户读出 `sync_tables` 和 `lake_sync.slot_pool`(1.15)里的槽名和发布名;执行后若 pg_lake_sync 已不存在,则在同一事务里 `DROP PUBLICATION IF EXISTS`,槽记入 `SlotsToDrop`(带子事务 ID),在 `XACT_EVENT_PRE_COMMIT` 时删除(槽的删除不是事务性的,所以放到提交前最后一步)。
    - `ROLLBACK`、`ROLLBACK TO SAVEPOINT`:对应条目被丢弃,槽和发布都保留;子事务提交时条目归入父事务。
    - `PREPARE TRANSACTION`:有待删槽时报错,拒绝 PREPARE。
-   - 槽仍被占用:最多等 5 秒(50×100 ms),之后 WARNING 并保留,提示用 `pg_drop_replication_slot`。
-   - 只删 pg_lake_sync 时镜像表 `<t>_duckdb_sync` 保留;从 pg_lake_engine 级联时镜像随 pg_lake_table 一起删除。回归脚本 `test/runtime_verify_drop_extension.sql`(破坏性,只在临时库运行)。`DROP OWNED` 走同一路径,未测。
+   - 槽仍被占用:最多等 5 秒(50×100 ms),之后 WARNING 并保留,提示用 `pg_drop_replication_slot`。池成员在 `sync_tables` 里记的就是共享槽和共享发布,`slot_pool` 里又列了一遍,所以每个名字只登记一次(`append_unique_name`),否则被占用的槽要等两轮、告警两次。见 `test/runtime_verify_slot_busy_drop.sql`。
+   - 只删 pg_lake_sync 时镜像表 `<t>_duckdb_sync` 保留;从 pg_lake_engine 级联时镜像随 pg_lake_table 一起删除。回归脚本 `test/runtime_verify_drop_extension.sql`(破坏性,只在临时库运行)。`DROP OWNED` 走同一路径,见 `test/runtime_verify_drop_owned.sql`。
 6. 安装(1.15,`src/ddl_hook.c`):带 CASCADE 的 `CREATE EXTENSION pg_lake` 执行成功后,如果 pg_lake_sync 还没装,钩子在同一事务里用 SPI 执行 `CREATE EXTENSION IF NOT EXISTS pg_lake_sync`。不带 CASCADE 时不装(pg_dump 恢复不受影响),binary upgrade 和恢复模式下也不装。
 7. 文档开关(1.15,`src/pg_lake_sync.c`):
    - `pg_lake.enabled` 和 `pg_lake_engine.duckdb_replication` 是 SIGHUP 参数。worker 的 `LightSleep` 收到 reload 后会重读配置,任一开关为 off 时跳过共享槽轮次和旧表的 apply,变更留在槽里。
-   - `pg_lake_engine.enable_duckdb_features` 是 POSTMASTER 参数。为 off 时 `_PG_init` 用 `PGC_S_OVERRIDE` 把 `pg_lake_table.enable_full_query_pushdown` 设成 off。
+   - `pg_lake_engine.enable_duckdb_features` 是 POSTMASTER 参数。为 off 时 `_PG_init` 用 `PGC_S_OVERRIDE` 把 `pg_lake_table.enable_full_query_pushdown` 设成 off。见 `test/runtime_verify_enable_duckdb_features.sql`(分三阶段,中间重启)。
 
 ## 6. 自动路由
 
