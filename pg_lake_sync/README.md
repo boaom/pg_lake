@@ -136,8 +136,9 @@ pgduck_server) and on PostgreSQL 18.3 (Linux, S3); see `test/runtime_verify_*.sq
    (`NOTICE: installing required extension "pg_lake_sync"`). A plain `CREATE EXTENSION pg_lake`
    without CASCADE does not, so a pg_dump restore is unaffected. `DROP EXTENSION pg_lake_engine
    CASCADE` then drops pg_lake_sync too. `lake.version()` is compiled into pg_lake from `git
-   describe`; when pg_lake is built outside a git checkout it returns ` ()`. See
-   `test/runtime_verify_create_extension_cascade.sql`.
+   describe` / `git rev-parse`: a build from a git checkout returns `<branch> (<commit>)`, e.g.
+   `main (a573f203)` on the PG 18.3 test server. A build from a source tree without `.git`
+   returns ` ()`. See `test/runtime_verify_create_extension_cascade.sql`.
 17. (fixed in 1.16) PostgreSQL 18 refuses UPDATE and DELETE on a table whose replica identity
    contains a stored generated column that its publications do not publish (`Replica identity
    must not contain unpublished generated columns`). `create_sync` sets REPLICA IDENTITY FULL on
@@ -155,6 +156,15 @@ pgduck_server) and on PostgreSQL 18.3 (Linux, S3); see `test/runtime_verify_*.sq
    the option, and changes decoded before RENAME COLUMN on tables with stored generated columns;
    run it in an empty scratch database) and `test/runtime_verify_column_mapping.sql` (no PK +
    stored generated column).
+18. Monitoring and WAL visibility.
+   - The sync worker is started by pg_extension_base, so its `pg_stat_activity.backend_type` is
+     `pg base extension worker`, not `background worker`. A count of
+     `backend_type = 'background worker'` returns 0 while the worker runs. Find the worker with
+     `application_name = 'pg_lake_sync worker'` (one row per database with pg_lake_sync).
+   - The worker's rounds and `lake_sync.apply_changes` read only WAL that is already flushed
+     (`pg_current_wal_flush_lsn()`). With `synchronous_commit = off`, a change committed a
+     moment ago is picked up once the walwriter flushes it. `force_sync` (`apply_changes_ex`)
+     flushes the WAL first, so it sees every change committed before the call.
 
 ## M2 API
     SELECT lake_sync.pause_sync('public.orders');

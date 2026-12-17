@@ -64,6 +64,7 @@ pg_lake_sync/
      - 然后记 `slot_pool.consumed_lsn`,提交后另起事务 `pg_replication_slot_advance`。
      - 崩溃后重读同一批是幂等的:每张表按自己的 `last_sync_lsn` / `spool_lsn` 跳过已处理的事务。见 `test/runtime_verify_crash_window.sql`(分两阶段,在写完 spool、推进槽之前用 kill -9 让服务器崩溃恢复)。
    - 对池成员调 `force_sync` / `apply_changes_ex`:在调用方事务里跑一轮,本表 apply,其它成员 spool,由 worker 稍后 apply。之后 `advance_slot` 把共享槽推进到 `consumed_lsn`。
+   - WAL 可见性:worker 的轮次和普通 `apply_changes` 只 peek 到 `pg_current_wal_flush_lsn()`,`synchronous_commit = off` 时刚提交的变更要等 walwriter 落盘后才读得到。`apply_changes_ex` 先 `XLogFlush(GetXLogInsertRecPtr())` 再读,所以 `force_sync` 返回时已经包含调用前提交的变更。
    - worker 每轮先跑共享槽轮次,再按表处理仍在用自己槽的旧表。
    - 列对应(1.14):按 Relation 消息里的列名把元组字段对应到 heap 列。pgoutput 不发送已删列;PG 17 及以前也不发送生成列。
    - 生成列:写镜像时按生成表达式计算。
